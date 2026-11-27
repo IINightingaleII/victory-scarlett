@@ -1,0 +1,76 @@
+# Session Handoff & Live Telemetry Ledger: 8 GB VRAM + Wave32 (RTX 5070 Laptop, 32 GB RAM)
+
+Updated: 2026-11-28 | Branch: `scarlett-fox` (changes pushed at `f3469af`, parent `bc264a4`)
+
+## 1. Target Hardware & Environment
+- **GPU:** NVIDIA GeForce RTX 5070 Laptop GPU (`8 GB` VRAM, DXGI local budget `7,123 MB`, shared budget `15,253 MB`, Wave32 `min=32 max=32`, driver `621.24`)
+- **System RAM:** `32,042 MB` (~32 GB)
+- **Launchers:** Shared `scripts/play-scarlett.ps1` invoked by `Play-Scarlett.cmd` (`--console series-x`) and `Play-Scarlett-SeriesS.cmd` (`--console series-s`), diagnostics build with precompiled warm shader cache (`25,689` shaders translated, `200` unsupported containers, zero validation errors).
+
+---
+
+## 2. Work Completed & Pushed (`f3469af`)
+1. **NVIDIA Wave32 Dark Water Tile Fix (`crates/victory-shader/src/emit/lower.rs`):**
+   - Ported `VICTORY_LOOP_EXITS` (`LimitExits`, adapted from `darkworldhm/victory-fork-darkworldhm@08fdf0b47` and `demoz53/victory-fork@ec51e9045`, default ON unless `VICTORY_LOOP_EXITS=0`).
+   - Moves Wave64 compute iteration-limit tests (`LOOP_LIMIT`) out of plain-jump latches (`abort_block`) onto natural `LaneExit::Branch` exits so Wave32 lanes reconverge before post-loop wave operations (ballots / slot numbering), removing dark rectangular tile artifacts on water.
+   - Unit tests added: `only_latches_reached_through_a_loop_exit_lose_their_abort`, `an_endless_loop_keeps_its_iteration_limit_in_the_latch`. (`victory-shader --lib`: `311 passed; 0 failed`.)
+2. **Low-VRAM Card Buffer Scaling (`crates/victory-gpu/src/shadow.rs`):**
+   - `default_card_limits_mb` on `<= 12 GiB` DXGI local budgets scales to `1 MiB` min and `18%` of budget clamped to `[512, 2048]` MiB (`1,282 MiB` on a `7,123 MiB` budget).
+   - Clamps `VICTORY_CARD_BUFFERS_MIN_KB < 1024` back to `1 MiB` when `max_bytes < 1536 MiB` (unless `VICTORY_CARD_BUFFERS_MB` is explicitly set) so small boot buffers do not exhaust the card buffer budget.
+3. **Suffix Refresh Coalescing (`crates/victory-gpu/src/host.rs`):**
+   - Added `Deferred::refreshed_tails` to coalesce overlapping same-end suffix `Step::Refresh` ranges in place within a list segment; cleared on `title_written` and per-shadow on `defer_gpu_write`. (`victory-gpu --lib host::`: `84 passed; 0 failed`.)
+4. **Launcher & Precompile Config (`scripts/play-scarlett.ps1`, `Play-Scarlett-SeriesS.cmd`):**
+   - Added `-Console series-x|series-s`, stale `.old` binary cleanup, and precompile stamp tracking `whole`, `pairs`, `loopexits`.
+   - **Active switches:** `VICTORY_FILL_FROM_PLACED=1`, `VICTORY_PLACED_ORDER=1`, `VICTORY_CARD_LISTS=1`, `VICTORY_CHUNK_FINAL=1`, `VICTORY_PREPARE_WIDE=1`, `VICTORY_UNDER_FUSED=1`, `VICTORY_PAGE_POOL=1`, `VICTORY_METER_THREAD=1`, `VICTORY_MEMORY_MAP=0`, `VICTORY_LIST_POOL_IDLE_S=10`, `VICTORY_STAGING_REST_MS=250`, `VICTORY_STAGING_PACK=1`, `VICTORY_WINDOW_UNMAP=1`, `VICTORY_REFRESH_PAGES=1`, `VICTORY_NARROW_WRITES=1`, `VICTORY_BIND_FILTER=1`, `VICTORY_WHOLE_SECTIONS=1`, `VICTORY_WAVE_PAIRS_FIRST=1`, `VICTORY_LOOP_EXITS=1`.
+   - **Tested & intentionally left OFF (regressed FPS or caused visual artifacts):** `VICTORY_GUARD_REST=15000`, `VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1`, `VICTORY_SEND_SPARE_MB=128`, `VICTORY_BIND_SAME=1`, `VICTORY_LIST_BATCH=1`, `VICTORY_RT_RESOLVE=1` (with BVH off), and `VICTORY_PAGE_MIGRATE` (never enable).
+
+---
+
+## 3. Live Telemetry Progression (`--console series-s`, Open World)
+
+| Phase / Runtime | Draws / Frame | Frame Time (FPS) | GPU Title Lists | Card Idle Behind Submit | Submit `preparing` | `waiting for the card` | Local VRAM Used / Budget | Shared GPU Used | Free System RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ~5 min (coastal opening) | ~3,533 | `57.3–61.0 ms` (`16.4–17.4 FPS`) | — | — | — | `1.6–12.0 ms` (guards) | — | — | `3,540 MB` |
+| ~15 min (`905 s`, dense scene) | `4,369–7,231` | usual `109–113 ms`, median `112 ms` (~`9.0 FPS`) | `50.9–60.2 ms` | `44.7–50.4 ms` | `79.8–87.8 ms` | `0.0 ms` | `6,184–6,211 / 7,123 MB` | `5,004–5,315 MB` | `1,219–1,855 MB` |
+| ~28 min (`1,676 s`, frame `17,972`) | `5,699–7,215` | 5s median `117 ms` (`105–160 ms`), usual `123 ms` (~`8.1–9.5 FPS`) | `60.3 ms` (`54.0–98.5 ms`) | `60.7 ms` | `98.5 ms` | `0.1 ms` | `6,448–6,460 / 7,123 MB` | `5,856–6,026 MB` | `800–1,301 MB` (`95–96%` load) |
+
+### Bottleneck Breakdown at 28 Minutes
+1. **CPU Submit Thread (`98.5 ms` `preparing` of `114.4 ms` at work):**
+   - Host memory refreshes: `35.7 ms` across `35` flushes (`11,037` ranges, `5,340` known no-op), copying `146.7 MB/frame` (`copies 42.2 ms`).
+   - Card copies & copy-back: `14.6 ms` (`272` hash passes over `1,057` pieces, `85` compare passes) + `23.4 ms` copy-back (`34.53 MB`).
+   - Write-watch & guards across threads: `9.6 ms` asking write watch + `34.4 ms` waiting for guards (`806` blocks read-only, `6,393` 4 KiB dirty pages).
+   - **Net effect:** The RTX 5070 itself executes the frame's title lists in `60.3 ms` and sits idle **`60.7 ms`** waiting behind `victory-submit`.
+2. **System RAM Tightening Over Long Sessions (`800–977 MB` free at 28 min):**
+   - `3,332–3,504 MB` held in `801–834` memory windows (`706` asked without length = `2,824 MB`).
+   - `1,131` host lists alive (`393` never reset since creation; `+1,141 MB` private growth while lists were made).
+   - `long frame 17972 (312 ms)` hit `24,045` page faults as free RAM touched `800 MB`, plus `127.9 ms` waiting on first-time PSO compilation (earlier ~13–15 min spikes waited `266.5–431.0 ms` on pipelines).
+3. **VRAM & Stability Health (`8 GB` card):**
+   - `0` guard faults, `0` failed pipelines, `0` OOM fallbacks after 28 minutes nonstop.
+   - `VICTORY_PAGE_POOL=1` holds `1,337 MB` across `21,405` pages where placed copies would have taken `13,434 MB` (**~12.1 GB VRAM saved**).
+   - Brief self-correcting warnings observed during streaming: 13 occurrences of `a texture picked by index changed after its upload` in the 20s window.
+
+---
+
+## 4. Prioritized Next-Step Roadmap
+*(Cross-referenced with `tools/docs/perf-research-forks.md`, `tools/docs/freeze-analysis.md`, and `tools/docs/memory-audit.md`)*
+
+- **P1 — Cut Shared-Memory Window Copies & `preparing` Refreshes (`35.7 ms` refreshes + `3.4 GB` windows):**
+  1. Quick A/B test with `VICTORY_INPLACE=1` and a strict cap `VICTORY_INPLACE_MB=1536` (`crates/victory-gpu/src/inplace.rs`; capped for 32 GB RAM safety since `OpenExistingHeapFromAddress1` locks pages).
+  2. Evaluate porting `VICTORY_PORT_CONSTANTS=1` (`tools/docs/perf-research-forks.md` #1, 32-bit `185 MB` graphics heap in place) and `VICTORY_POOL_INPLACE` (`perf-research-forks.md` #2, with late-wait safety guard).
+- **P2 — Reclaim Never-Reset Command Allocators & Protect Free RAM (`800 MB` floor at 28 min):**
+  1. Port `VICTORY_ALLOCATOR_RENEW=512` (`perf-research-forks.md` #9, Rubenpannen `5df4fb31`, ~70 lines in `host.rs` / `list.rs`) to address the `393` never-reset host lists (`+1,141 MB` private growth).
+  2. A/B test `VICTORY_HEAP_PACK=1` (`tools/docs/memory-audit.md` #5).
+- **P3 — Trim Submit-Thread Card-Copy & Lock Contention (`14.6 ms` card copies):**
+  1. Port `VICTORY_SEND_BY_RANGE` + `VICTORY_COPY_NO_READBACK` (`perf-research-forks.md` #4, Rubenpannen `e4822e14`, ~80 lines in `shadow.rs` / `host.rs` / `host/place.rs`).
+  2. Port `VICTORY_LOCK_SPLIT` (`perf-research-forks.md` #3, ~200 lines in `descriptor/host.rs` / `host.rs`: sharded `RETIRED`, `Made::LOCKS` `512 -> 16384`, lock-free `Queued` bitset).
+- **P4 — Eliminate First-Encounter PSO Compilation Stutters (`128–431 ms` spikes):**
+  - Run with `VICTORY_PIPELINE_BOOK=1` (`crates/victory-gpu/src/pipeline/known.rs`) and warm with `victory.exe warm --used`.
+- **P5 — Optional UX Enhancement for Driver Frame Generation (NVIDIA Smooth Motion):**
+  - `crates/victory-gpu/src/host.rs` creates a bordered windowed `DXGI_SWAP_EFFECT_FLIP_DISCARD` swapchain without borderless fullscreen or `VS_VERSIONINFO`, preventing Windows Independent Flip & NVIDIA App auto-detection. Adding `F11` / `Alt+Enter` borderless fullscreen + `ALLOW_TEARING` makes driver Smooth Motion / LSFG cleaner.
+
+---
+
+## 5. Build, Policy & Safety Checklist for Next Model / Agent
+- **Pinned Rust:** `1.98.1` (`x86_64-pc-windows-msvc`), build with `cargo build --profile diag -p victory --features diagnostics --locked` (rename `target\diag\victory.exe` -> `.old` first if the game is running).
+- **Asset Policy (`docs/asset-policy.md`):** Never paste game symbols, hashes, addresses, binaries, or screenshots into repo/issues/PRs. Always run `cargo xtask policy --staged` before committing.
+- **Shader cache note:** Do not use text editors on `crates/victory-gpu/src/shader_cache.rs` (contains NUL bytes); `crates/victory-shader/build.rs` auto-tracks `"VICTORY_*"` switch strings via `translation_fingerprint()`.
