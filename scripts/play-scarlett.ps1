@@ -4,6 +4,7 @@
 #
 # -Game        your own dump: the folder with game_scarlett_master.exe (or that file itself).
 #              Remembered in game-folder.txt next to the repository's README, so later starts need no -Game.
+# -Console     series-x (default) or series-s: the console model the title sees (device type, memory).
 # -Build       diag (default: the build all measurements are of) or release
 # -Victory     another victory.exe than target\<Build>\victory.exe
 # -Cache       shader and pipeline caches (default: %LOCALAPPDATA%\victory-scarlett\cache). A first run fills them
@@ -30,6 +31,7 @@
 param(
     [string]$Game = '',
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [string]$Victory = '',
     [string]$Cache = '',
     [string]$Data = '',
@@ -56,6 +58,7 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "No game_scarlett
 Set-Content -LiteralPath $remembered -Value $Game -Encoding utf8
 
 if (-not $Victory) { $Victory = Join-Path $root "target\$Build\victory.exe" }
+Remove-Item -LiteralPath "$Victory.old" -Force -ErrorAction SilentlyContinue
 if (-not (Test-Path -LiteralPath $Victory -PathType Leaf)) {
     throw "No $Victory. Build it first: cargo build --profile diag -p victory --features diagnostics --locked"
 }
@@ -110,6 +113,30 @@ $set = [ordered]@{
 
     # Draw set-up: only the table slots a program can read; texture-queue notes that change nothing skip its lock
     VICTORY_TABLE_NAMED_ONLY = '1'; VICTORY_QUEUE_MARKS = '1'
+
+    # Submit-thread flight waits, refresh spreading, card-copy tracking, and shared 64 KiB texture pages
+    # (VICTORY_PAGE_MIGRATE stays off)
+    VICTORY_FILL_FROM_PLACED = '1'; VICTORY_PLACED_ORDER = '1'
+    VICTORY_CARD_LISTS = '1'; VICTORY_CHUNK_FINAL = '1'
+    VICTORY_PREPARE_WIDE = '1'; VICTORY_UNDER_FUSED = '1'
+    VICTORY_PAGE_POOL = '1'
+    VICTORY_METER_THREAD = '1'; VICTORY_MEMORY_MAP = '0'
+
+    # System RAM trims (low risk): faster staging reuse/packing, idle host lists let go, windows let go on unmap.
+    # (VICTORY_WINDOW_KB=1024 / VICTORY_WINDOW_TAILS=1 / VICTORY_SEND_SPARE_MB=128 cost frame rate: left out)
+    VICTORY_LIST_POOL_IDLE_S = '10'; VICTORY_STAGING_REST_MS = '250'; VICTORY_STAGING_PACK = '1'
+    VICTORY_WINDOW_UNMAP = '1'
+
+    # Refresh contention: exact sub-range page refreshes, narrow write flushes, unchanged root arguments left out.
+    # (VICTORY_GUARD_REST=15000 / VICTORY_BIND_SAME / VICTORY_LIST_BATCH cost frame rate: left out)
+    VICTORY_REFRESH_PAGES = '1'; VICTORY_NARROW_WRITES = '1'
+    VICTORY_BIND_FILTER = '1'
+
+    # Wave64-on-Wave32 exact shader translation (NVIDIA 32-lane waves): fuse split whole-wave sections
+    # (fixes split v_permlanex16_b32 sections), prefer exact paired 64-lane
+    # lowering ahead of approximate 32-lane half-tile forms, and test loop limits at covered exits so
+    # lanes reconverge before post-loop wave ops (fixes dark rectangular tiles on water)
+    VICTORY_WHOLE_SECTIONS = '1'; VICTORY_WAVE_PAIRS_FIRST = '1'; VICTORY_LOOP_EXITS = '1'
 }
 if ($Hooks -and -not $NoHooks) {
     # The memory hooks
@@ -128,7 +155,7 @@ foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 $rpf = Join-Path $Game 'shaders.rpf'
 $mark = Join-Path $Cache 'scarlett-shaders-ahead.txt'
 $built = Get-Item -LiteralPath $Victory
-$stamp = '{0}|{1}|{2}|probe={3}|rays={4}' -f $built.Length, $built.LastWriteTimeUtc.Ticks, $Build, $set['VICTORY_PROBE_RAYS'], $set['VICTORY_BVH_BUILDER']
+$stamp = '{0}|{1}|{2}|probe={3}|rays={4}|whole={5}|pairs={6}|loopexits={7}' -f $built.Length, $built.LastWriteTimeUtc.Ticks, $Build, $set['VICTORY_PROBE_RAYS'], $set['VICTORY_BVH_BUILDER'], $set['VICTORY_WHOLE_SECTIONS'], $set['VICTORY_WAVE_PAIRS_FIRST'], $set['VICTORY_LOOP_EXITS']
 $have = if (Test-Path -LiteralPath $mark) { Get-Content -LiteralPath $mark -TotalCount 1 } else { '' }
 if (-not $NoPrecompile -and $have -ne $stamp) {
     if (Test-Path -LiteralPath $rpf -PathType Leaf) {
@@ -145,8 +172,9 @@ if (-not $NoPrecompile -and $have -ne $stamp) {
 }
 if ($OnlyPrecompile) { exit 0 }
 
-Write-Host ("Series X mode, {0} build, ray tracing {1}, memory hooks {2}" -f $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }))
+$consoleLabel = if ($Console -eq 'series-s') { 'Series S' } else { 'Series X' }
+Write-Host ("{0} mode, {1} build, ray tracing {2}, memory hooks {3}" -f $consoleLabel, $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }))
 Write-Host "Cache: $Cache"
 Write-Host "Saves: $Data"
-& $Victory run $exe --execute
+& $Victory run $exe --console $Console --execute
 exit $LASTEXITCODE

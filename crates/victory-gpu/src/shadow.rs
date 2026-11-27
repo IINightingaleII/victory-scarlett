@@ -178,8 +178,9 @@ pub(crate) fn cards() -> bool {
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
-///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
+/// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
+/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is at most 12 GiB):
+///   `1 MiB` min, `18%` of local budget clamped to `[512, 2048]` MiB.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
 ///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
@@ -193,7 +194,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
-        (16, 512)
+        (1, (budget_mb.saturating_mul(18) / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
     } else {
@@ -216,11 +217,33 @@ fn resolve_card_limits(
     (min_bytes, max_bytes)
 }
 
+/// Apply `VICTORY_CARD_BUFFERS_MIN_KB` (`min_kb_override`), clamping sub-1 MiB
+/// thresholds back to 1 MiB when `max_bytes < 1536 MiB` (unless `VICTORY_CARD_BUFFERS_MB`
+/// was explicitly set) so ~3,300 small boot buffers (~450 MiB) cannot exhaust a
+/// tight `<= 12 GiB` card-buffer budget ahead of `>= 1 MiB` world buffers (~941 MiB).
+fn apply_min_kb_override(
+    min_bytes: u64,
+    max_bytes: u64,
+    min_kb_override: Option<u64>,
+    explicit_max_mb: bool,
+) -> (u64, bool) {
+    const MIB: u64 = 1 << 20;
+    let Some(kib) = min_kb_override.filter(|&k| k > 0) else {
+        return (min_bytes, false);
+    };
+    let requested = kib.saturating_mul(1 << 10);
+    if requested < MIB && max_bytes < 1536 * MIB && !explicit_max_mb {
+        (min_bytes.min(MIB), true)
+    } else {
+        (requested, false)
+    }
+}
+
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
+/// Defaults scale with the adapter's local VRAM budget (1 MiB / 18% on
 /// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
@@ -228,20 +251,30 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
-            vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
-        );
+        let max_mb_env = env_mb("VICTORY_CARD_BUFFERS_MB");
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
-            min_bytes = kib << 10;
+        let min_kb_env = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let (mut min_bytes, max_bytes) = resolve_card_limits(
+            vram_budget,
+            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
+            max_mb_env,
+        );
+        let (adjusted_min, min_kb_clamped) =
+            apply_min_kb_override(min_bytes, max_bytes, min_kb_env, max_mb_env.is_some());
+        min_bytes = adjusted_min;
+        if min_kb_clamped {
+            tracing::info!(
+                requested_min_kb = min_kb_env,
+                clamped_min_kb = min_bytes >> 10,
+                card_buffers_max_mb = max_bytes >> 20,
+                "clamped VICTORY_CARD_BUFFERS_MIN_KB to 1 MiB because card_buffers_max_mb < 1536"
+            );
         }
         if card_all() {
             min_bytes = 0;
@@ -6348,8 +6381,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        WINDOW, apply_min_kb_override, cover, default_card_limits_mb, grid, holder, longest_tail,
+        resolve_card_limits, tail_of, window_of,
     };
 
     #[test]
@@ -6357,11 +6390,12 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure) and <= 12 GiB keep the 12 GB baseline.
+        // Unknown (WARP / query failure) keeps (16, 512); <= 12 GiB uses 1 MiB min and 18% clamped to [512, 2048] MiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
+        assert_eq!(default_card_limits_mb(Some(7123 * MIB)), (1, 1282));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (1, 1474));
+        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (1, 2027));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (1, 2048));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
         assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
@@ -6380,6 +6414,11 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+
+        // Sub-1 MiB VICTORY_CARD_BUFFERS_MIN_KB is clamped to 1 MiB on tight (< 1536 MiB) budgets unless max MB was explicit.
+        assert_eq!(apply_min_kb_override(MIB, 1282 * MIB, Some(64), false), (MIB, true));
+        assert_eq!(apply_min_kb_override(4 * MIB, 2048 * MIB, Some(64), false), (64 * 1024, false));
+        assert_eq!(apply_min_kb_override(MIB, 1282 * MIB, Some(64), true), (64 * 1024, false));
     }
 
     /// An ask that may take any window takes the longest that holds all of

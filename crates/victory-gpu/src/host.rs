@@ -2490,6 +2490,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// For each `(host copy, end address)` refreshed since the last title
+    /// write (or shader write to that copy): `(copies index, min address)` of
+    /// the widest tail `[min address, end)` already queued in `copies`.
+    refreshed_tails: std::collections::HashMap<(usize, usize), (usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2539,6 +2543,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.refreshed_tails.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -7358,15 +7363,32 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        let new = deferred.refreshed.insert(key);
-        if new {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let end = address.saturating_add(len);
+        let new = if let Some(&(idx, min_addr)) = deferred.refreshed_tails.get(&(ptr, end)) {
+            if address < min_addr {
+                if let Some(Step::Refresh(_, a, l)) = deferred.copies.get_mut(idx) {
+                    *a = address;
+                    *l = end - address;
+                }
+                deferred.refreshed_tails.insert((ptr, end), (idx, address));
+                deferred.refreshed.insert((ptr, address, len));
+            }
+            false
+        } else if deferred.refreshed.insert((ptr, address, len)) {
+            let idx = deferred.copies.len();
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
-        }
+            deferred.refreshed_tails.insert((ptr, end), (idx, address));
+            true
+        } else {
+            false
+        };
         #[cfg(feature = "diagnostics")]
         refresh_asked(new, len);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = new;
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -7381,8 +7403,12 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (ptr, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
+            // Subsequent refreshes of this copy must stay ordered after this
+            // `GpuWrite` rather than widening an earlier `Step::Refresh`.
+            deferred.refreshed_tails.retain(|&(p, _), _| p != ptr);
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
     }
