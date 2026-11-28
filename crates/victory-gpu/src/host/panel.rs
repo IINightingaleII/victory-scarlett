@@ -424,6 +424,8 @@ fn text(l: &Look) -> Vec<Line> {
     let probe = crate::switch::on("VICTORY_PROBE_RAYS");
     let ambient = env("VICTORY_AMBIENT").unwrap_or_else(|| "OFF".into());
     out.push((format!("RT {}  PROBE RAYS {}  AMBIENT {ambient}", on(rt), on(probe)), INK_HEAD));
+    let (dlss, warn) = crate::streamline::overlay_line();
+    out.push((dlss, if warn { INK_WARN } else { INK_HEAD }));
     // The translator's switch (victory-shader `emit::lower`): on unless 0.
     let guard = std::env::var_os("VICTORY_NAN_GUARD_STORES").is_none_or(|v| v != "0");
     out.push((format!("NAN STORE GUARD {}  NAN METER {}", on(guard), on(crate::nanmeter::on())), INK_HEAD));

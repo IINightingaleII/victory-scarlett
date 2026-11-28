@@ -169,6 +169,31 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     }
 }
 
+/// Work of ours at a place in a title list (DLSS in place of the title's
+/// FidelityFX upscaling, `crate::streamline`): it is given the host list
+/// there and says whether it recorded into it; if it did, what the title set
+/// is set again before the title's next draw or dispatch.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Runs `work` now at this place of title list `this`. False (the work is
+/// dropped unrun) if the list records nowhere, or if list calls are only
+/// written down (`VICTORY_THIN=1`), whose streams do not carry it here: the
+/// caller then leaves the title's own work to run. (Ported from
+/// trustno1-coder/VIctory-NVIDIA, without its `VICTORY_THIN` stream op.)
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() || thin::wanted() || host_list(this).is_none() {
+        return false;
+    }
+    with_state(this, |host, state| {
+        if work(host) {
+            state.replay(host);
+        }
+    });
+    true
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.

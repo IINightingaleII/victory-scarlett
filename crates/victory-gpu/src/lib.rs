@@ -33,6 +33,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod external;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -92,6 +94,9 @@ mod nanmeter;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+/// DLSS Super Resolution through NVIDIA Streamline (`VICTORY_DLSS_MODE`).
+#[cfg(windows)]
+pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
