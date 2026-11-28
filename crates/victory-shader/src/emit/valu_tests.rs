@@ -2610,3 +2610,114 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
         assert_eq!(out[0][..8], bits[..], "{backend}: buffer_load_format_d16_xyzw through a halves place");
     }
 }
+
+/// (D1, `VICTORY_NAN_GUARD_STORES=1`) The store guard scrubs only what a float operation of
+/// the program made, and never through a typed buffer view of an integer format: a loaded
+/// packed colour 0xFF800000 (-inf as a float) and NaN bits keep their bits; a float-made
+/// NaN (0x7FFFFFFF as NVIDIA makes it, not only the quiet 0x7FC00000) becomes 0 and an
+/// infinity -65504 through a float view, and stays as it is through an integer view
+/// (view-kind word). With the switch off nothing changes.
+#[test]
+fn nan_store_guard_spares_loaded_bits_and_integer_views() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT,
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::lower::TEST_NAN_GUARD_STORES.set(None);
+        }
+    }
+    let _reset = Reset;
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const ONE: u16 = 242; // inline constant 1.0
+    let mut body = Vec::new();
+    // table[0] typed input, table[1] typed out (float-made), table[2] typed out (loaded bits).
+    body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+    body.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
+    body.extend_from_slice(&s_load_dwordx4_off(16, 4, 64));
+    // buffer_load_format_xyzw v[2:5], v0, s[8:11] idxen
+    body.extend_from_slice(&mubuf_idxen(0x03, 2, 0, 8));
+    // buffer_store_format_xyzw v[2:5], v0, s[16:19] idxen: the loaded bits
+    body.extend_from_slice(&mubuf_idxen(0x07, 2, 0, 16));
+    // v_mul_f32 v2..v5, 1.0, v2..v5: the same values, made by a float operation
+    for r in 2..6u8 {
+        body.push(vop2(0x08, r, ONE, r));
+    }
+    // buffer_store_format_xyzw v[2:5], v0, s[12:15] idxen
+    body.extend_from_slice(&mubuf_idxen(0x07, 2, 0, 12));
+    let used: Vec<UsedResource> = (0..3u32)
+        .map(|k| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: k,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        })
+        .collect();
+    // Per element: NVIDIA's NaN, a packed colour that is -inf as a float, 1.0, a quiet NaN.
+    let lane: [u32; 4] = [0x7FFF_FFFF, 0xFF80_0000, 0x3F80_0000, 0x7FC0_0000];
+    let input: Vec<u32> = lane.iter().copied().cycle().take(16).collect();
+    let zeros = [0u32; 16];
+    let is_nan = |b: u32| b & 0x7FFF_FFFF > 0x7F80_0000;
+    // The same bits, a NaN read as any NaN (a host may make its own).
+    let same = |got: &[u32], want: &[u32]| {
+        got.iter().zip(want).all(|(&g, &w)| if is_nan(w) { is_nan(g) } else { g == w })
+    };
+    for on in [false, true] {
+        super::lower::TEST_NAN_GUARD_STORES.set(Some(on));
+        let shader = build_table_typed_cs(&body, used.clone());
+        assert_eq!(
+            shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+            on && super::lower::d16_view_kinds(),
+            "the view-kind word is asked for only with the store guard on (on={on})"
+        );
+        let guarded: Vec<u32> = lane.iter().map(|&b| super::lower::nan_guarded_bits(b)).collect();
+        assert_eq!(guarded, [0, 0xC77F_E000, 0x3F80_0000, 0]);
+        for (backend, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {backend} device; skipped");
+                continue;
+            };
+            eprintln!("{backend}: on={on}");
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{backend}: compute_pipeline failed: {e}"));
+            for (label, format, kind) in [
+                ("R32G32B32A32_FLOAT", DXGI_FORMAT_R32G32B32A32_FLOAT, 0u32),
+                ("R32G32B32A32_UINT", DXGI_FORMAT_R32G32B32A32_UINT, super::VIEW_INTEGER),
+            ] {
+                let views = [
+                    View::TypedUav { data: &input, format: DXGI_FORMAT_R32G32B32A32_UINT, elem_bytes: 16 },
+                    View::TypedUav { data: &zeros, format, elem_bytes: 16 },
+                    View::TypedUav { data: &zeros, format, elem_bytes: 16 },
+                ];
+                let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                let mut roots = vec![(0, Root::Constants(ud))];
+                if shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES) {
+                    roots.push((1, Root::View { srv: true, data: vec![16 | super::VIEW_INTEGER, 16 | kind, 16 | kind] }));
+                }
+                let out = host
+                    .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
+                    .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
+                let want_made: &[u32] = if on && kind == 0 { &guarded } else { &lane };
+                for e in 0..4 {
+                    let at = e * 4..e * 4 + 4;
+                    assert!(
+                        same(&out[2][at.clone()], &lane),
+                        "{backend} {label} on={on}: loaded bits must be stored as they are: {:08x?}",
+                        &out[2][at.clone()]
+                    );
+                    assert!(
+                        same(&out[1][at.clone()], want_made),
+                        "{backend} {label} on={on}: float-made values: {:08x?}, want {want_made:08x?}",
+                        &out[1][at]
+                    );
+                }
+            }
+        }
+    }
+}
