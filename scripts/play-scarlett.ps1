@@ -19,14 +19,7 @@
 #              moment. Off by default until that is fixed.
 # -NoPrecompile  skip the step below
 # -OnlyPrecompile  do the step below and stop, without starting the game
-# -NoLog       do not write a session log
 # -More        other settings, last word: -More @{ VICTORY_LOG = 'warn' }
-#
-# Each start writes victory.exe's full stdout and stderr to
-# logs\run-<console>-<yyyyMMdd-HHmmss>.log under the repository (console is
-# series-s or series-x) and still prints it in this window. The file begins
-# with the start time, console, victory.exe path and timestamp, git HEAD, and
-# the VICTORY_* variables this script set. -NoLog turns that off.
 #
 # Before the game starts, the game's shaders are translated ahead (victory.exe shaders <shaders.rpf>) whenever
 # that is needed: on the first start, after a new build of victory.exe, and after a change of a setting that
@@ -50,7 +43,6 @@ param(
     [switch]$NoHooks,
     [switch]$NoPrecompile,
     [switch]$OnlyPrecompile,
-    [switch]$NoLog,
     [hashtable]$More = @{}
 )
 $ErrorActionPreference = 'Stop'
@@ -163,158 +155,6 @@ if ($AutoStart) {
 foreach ($k in $More.Keys) { $set[$k] = [string]$More[$k] }
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 
-# Session log: a C# tee (not the PowerShell pipeline) copies stdout+stderr to the
-# file with AutoFlush and still writes them to this window, so large logs do not
-# stall the game. The same file is reused if this script also runs the shader
-# precompile step first.
-$script:LaunchLog = $null
-$script:LogTeeReady = $false
-
-function Format-NativeArgs([string[]]$Items) {
-    # Quote only when needed. Backslashes are ordinary except immediately
-    # before a quote or the closing quote (CommandLineToArgvW).
-    ($Items | ForEach-Object {
-        $s = [string]$_
-        if ($s -notmatch '[\s"]') {
-            $s
-        } else {
-            $n = 0
-            $i = $s.Length - 1
-            while ($i -ge 0 -and $s[$i] -eq [char]0x5C) { $n++; $i-- }
-            $head = if ($n -gt 0) { $s.Substring(0, $s.Length - $n) } else { $s }
-            '"' + ($head -replace '"', '\"') + ('\' * (2 * $n)) + '"'
-        }
-    }) -join ' '
-}
-
-function Initialize-LogTee {
-    if ($script:LogTeeReady) { return }
-    $cs = @'
-using System;
-using System.Diagnostics;
-using System.IO;
-using System.Text;
-using System.Threading;
-
-public static class VictoryLogTee {
-    public static int Run(string fileName, string arguments, string logPath) {
-        var psi = new ProcessStartInfo();
-        psi.FileName = fileName;
-        psi.Arguments = arguments;
-        psi.UseShellExecute = false;
-        psi.RedirectStandardOutput = true;
-        psi.RedirectStandardError = true;
-        psi.CreateNoWindow = false;
-        var utf8 = new UTF8Encoding(false, false);
-        psi.StandardOutputEncoding = utf8;
-        psi.StandardErrorEncoding = utf8;
-
-        var proc = new Process();
-        proc.StartInfo = psi;
-        var locker = new object();
-        StreamWriter writer = null;
-        if (!string.IsNullOrEmpty(logPath)) {
-            writer = new StreamWriter(logPath, true, utf8);
-            writer.AutoFlush = true;
-        }
-
-        DataReceivedEventHandler handler = delegate(object sender, DataReceivedEventArgs e) {
-            if (e.Data == null) return;
-            Console.Out.WriteLine(e.Data);
-            if (writer != null) {
-                lock (locker) { writer.WriteLine(e.Data); }
-            }
-        };
-
-        ConsoleCancelEventHandler onCancel = delegate(object sender, ConsoleCancelEventArgs e) {
-            e.Cancel = true;
-        };
-        Console.CancelKeyPress += onCancel;
-        proc.OutputDataReceived += handler;
-        proc.ErrorDataReceived += handler;
-        try {
-            proc.Start();
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
-            proc.WaitForExit(int.MaxValue);
-            proc.WaitForExit();
-            return proc.ExitCode;
-        } finally {
-            Console.CancelKeyPress -= onCancel;
-            if (writer != null) {
-                lock (locker) {
-                    writer.Flush();
-                    writer.Dispose();
-                    writer = null;
-                }
-            }
-            try { proc.Dispose(); } catch { }
-        }
-    }
-}
-'@
-    Add-Type -TypeDefinition $cs -Language CSharp
-    $script:LogTeeReady = $true
-}
-
-function Initialize-LaunchLog {
-    if ($NoLog) { return }
-    if ($script:LaunchLog) { return }
-
-    $logs = Join-Path $root 'logs'
-    New-Item -ItemType Directory -Force -Path $logs | Out-Null
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $script:LaunchLog = Join-Path $logs ("run-{0}-{1}.log" -f $Console, $stamp)
-
-    $started = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
-    $built = Get-Item -LiteralPath $Victory
-    $head = 'unknown'
-    try {
-        $gitOut = & git -C $root rev-parse --short HEAD 2>$null
-        if ($LASTEXITCODE -eq 0 -and $gitOut) { $head = [string]$gitOut.Trim() }
-    } catch { }
-
-    $utf8 = New-Object System.Text.UTF8Encoding $false, $false
-    $sw = New-Object System.IO.StreamWriter($script:LaunchLog, $false, $utf8)
-    try {
-        $sw.WriteLine(('started: {0}' -f $started))
-        $sw.WriteLine(('console: {0}' -f $Console))
-        $sw.WriteLine(('victory.exe: {0}' -f $built.FullName))
-        $sw.WriteLine(('victory.exe last write: {0}' -f ([DateTimeOffset]$built.LastWriteTime).ToString('yyyy-MM-dd HH:mm:ss zzz')))
-        $sw.WriteLine(('git HEAD: {0}' -f $head))
-        $sw.WriteLine('VICTORY_* environment:')
-        foreach ($k in $set.Keys) {
-            $sw.WriteLine(('  {0}={1}' -f $k, $set[$k]))
-        }
-        $sw.WriteLine('# --- process output begins ---')
-    } finally {
-        $sw.Flush()
-        $sw.Dispose()
-    }
-    Write-Host "Log: $($script:LaunchLog)"
-    Initialize-LogTee
-}
-
-function Invoke-Victory {
-    param([Parameter(Mandatory = $true)][string[]]$ArgumentList)
-    if ($NoLog) {
-        # Start-Process keeps child output on this console and returns only the
-        # exit code (the call operator would leak stdout into this function's
-        # output and break Show-LaunchLogPath).
-        $p = Start-Process -FilePath $Victory -ArgumentList $ArgumentList -NoNewWindow -Wait -PassThru
-        return $p.ExitCode
-    }
-    Initialize-LaunchLog
-    return [VictoryLogTee]::Run($Victory, (Format-NativeArgs $ArgumentList), $script:LaunchLog)
-}
-
-function Show-LaunchLogPath([int]$Code) {
-    if ($script:LaunchLog) {
-        Write-Host "Log saved: $($script:LaunchLog)"
-    }
-    exit $Code
-}
-
 # Shaders translated ahead, when needed: the mark holds what the translations depend on that this script knows of
 # (the build and the settings that change the translation).
 $rpf = Join-Path $Game 'shaders.rpf'
@@ -325,8 +165,8 @@ $have = if (Test-Path -LiteralPath $mark) { Get-Content -LiteralPath $mark -Tota
 if (-not $NoPrecompile -and $have -ne $stamp) {
     if (Test-Path -LiteralPath $rpf -PathType Leaf) {
         Write-Host 'Translating the game''s shaders ahead (needed once per build and setting; a few minutes)...'
-        $pre = Invoke-Victory -ArgumentList @('shaders', $rpf)
-        if ($pre -eq 0) {
+        & $Victory shaders $rpf
+        if ($LASTEXITCODE -eq 0) {
             Set-Content -LiteralPath $mark -Value $stamp -Encoding utf8
         } else {
             Write-Warning 'Translating ahead failed; the shaders will be translated while playing instead.'
@@ -335,11 +175,11 @@ if (-not $NoPrecompile -and $have -ne $stamp) {
         Write-Warning "No shaders.rpf in ${Game}: the shaders will be translated while playing."
     }
 }
-if ($OnlyPrecompile) { Show-LaunchLogPath 0 }
+if ($OnlyPrecompile) { exit 0 }
 
 $consoleLabel = if ($Console -eq 'series-s') { 'Series S' } else { 'Series X' }
 Write-Host ("{0} mode, {1} build, ray tracing {2}, memory hooks {3}" -f $consoleLabel, $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }))
 Write-Host "Cache: $Cache"
 Write-Host "Saves: $Data"
-$code = Invoke-Victory -ArgumentList @('run', $exe, '--console', $Console, '--execute')
-Show-LaunchLogPath $code
+& $Victory run $exe --console $Console --execute
+exit $LASTEXITCODE
