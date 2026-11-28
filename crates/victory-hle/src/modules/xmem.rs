@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -372,7 +373,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            free_title_virtual(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
@@ -382,6 +383,55 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             Layout::from_size_align_unchecked(size, align),
         );
     }
+}
+
+/// Queries the byte extent of `address` (using `size` if non-zero, otherwise
+/// walking contiguous subregions sharing the same `AllocationBase`), notifies
+/// `victory_gpu` to release any in-place private heaps and tracking state, then
+/// calls `VirtualFree(address, size, kind)`.
+unsafe fn free_title_virtual(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // Splitting and joining placeholders changes nothing they show.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 && !address.is_null() {
+        let free_len = if size != 0 {
+            size
+        } else {
+            let at = address as usize;
+            let mut end = at;
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            while unsafe { VirtualQuery(end as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0
+                && info.AllocationBase == address
+            {
+                let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+                if next <= end {
+                    break;
+                }
+                end = next;
+            }
+            end.saturating_sub(at).max(PAGE)
+        };
+        victory_gpu::title_memory_freeing(address as usize, free_len);
+        victory_gpu::title_memory_freed(address as usize, size);
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualFree(address, size, kind) }
+}
+
+/// Whether physical-page pool sections are created with `SEC_COMMIT` so the GPU
+/// side can open each section once and place zero-copy windows over contiguous
+/// runs (`VICTORY_POOL_INPLACE`: defaults on when `VICTORY_INPLACE >= 1`;
+/// `VICTORY_POOL_INPLACE=0` keeps `SEC_RESERVE`).
+fn pool_inplace_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        if let Some(v) = std::env::var_os("VICTORY_POOL_INPLACE") {
+            return v != "0";
+        }
+        std::env::var("VICTORY_INPLACE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .is_some_and(|lvl| lvl >= 1)
+    });
+    *ON
 }
 
 /// A retail console has no tools memory.
@@ -399,6 +449,8 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// True if created with `SEC_COMMIT` (Wine or `VICTORY_POOL_INPLACE`).
+    sec_commit: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -437,24 +489,26 @@ impl Section {
         if base == 0 {
             return None;
         }
-        let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
-        let mut page = index;
-        while page < index + n {
-            if !missing(page) {
-                page += 1;
-                continue;
+        if !self.sec_commit {
+            let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
+            let mut page = index;
+            while page < index + n {
+                if !missing(page) {
+                    page += 1;
+                    continue;
+                }
+                let run = (page..index + n).take_while(|&p| missing(p)).count();
+                if run == 0 {
+                    continue; // another worker committed it meanwhile
+                }
+                if !commit(base + page * PAGE, run * PAGE) {
+                    return None;
+                }
+                for p in page..page + run {
+                    self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                }
+                page += run;
             }
-            let run = (page..index + n).take_while(|&p| missing(p)).count();
-            if run == 0 {
-                continue; // another worker committed it meanwhile
-            }
-            if !commit(base + page * PAGE, run * PAGE) {
-                return None;
-            }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
-            page += run;
         }
         pool_discard::written(self, index, n);
         Some(base + index * PAGE)
@@ -480,7 +534,8 @@ impl Section {
 
     /// (V2) Whether page `index` is committed (as far as a view asked).
     fn page_committed(&self, index: usize) -> bool {
-        on_wine()
+        self.sec_commit
+            || on_wine()
             || self.committed.get(index / 64).is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) >> (index % 64) & 1 != 0)
     }
 
@@ -488,6 +543,9 @@ impl Section {
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
+        if self.sec_commit {
+            return true;
+        }
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
@@ -694,24 +752,42 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
+    // A pagefile-backed section of `size` bytes. When `VICTORY_POOL_INPLACE` (or
+    // Wine) is active, try `SEC_COMMIT` first so D3D12 can open the section as
+    // a zero-copy heap (touch-on-demand, 0 MB working set until written); if the
+    // OS refuses the commit upfront, fall back cleanly to `SEC_RESERVE`.
+    let want_commit = on_wine() || pool_inplace_on();
     // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
+    let (mut handle, mut sec_commit) = unsafe {
+        let flags = PAGE_READWRITE | if want_commit { SEC_COMMIT } else { SEC_RESERVE };
+        (
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                flags,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            ),
+            want_commit,
         )
     };
+    if handle.is_null() && want_commit && !on_wine() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(n, mb = size >> 20, %error, "XMemAllocatePhysicalPages: SEC_COMMIT refused, falling back to SEC_RESERVE");
+        // SAFETY: plain section creation fallback.
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        sec_commit = false;
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -721,15 +797,17 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        sec_commit,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    // For the GPU side's in-place placement and census: only a committed
+    // section can be opened as a host heap.
+    victory_gpu::title_memory_section(handle as usize, size as u64, sec_commit);
     let section = Arc::new(Section {
         handle,
         pages: n,
+        sec_commit,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         resident: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -1762,7 +1840,7 @@ fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
         map_runs::touch(to, len);
     }
     unmap(&mut physical, to, len);
-    if from != 0 && map_runs::apply() && soft::mode() != soft::COPIES {
+    if from != 0 && map_runs::apply() && soft::mode() == soft::OFF {
         // (V, `VICTORY_MAP_RUNS=1`) Pages consecutive in the section as one
         // view each.
         let mut k = 0;
@@ -4328,13 +4406,8 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
-    // Splitting and joining placeholders changes nothing they show.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        victory_gpu::title_memory_freed(address as usize, size);
-    }
-    // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    // SAFETY: the title's own arguments, cleaned/unpinned before releasing.
+    unsafe { free_title_virtual(address, size, kind) }
 }
 
 pub(crate) fn module() -> HleModule {

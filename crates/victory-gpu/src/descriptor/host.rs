@@ -3447,6 +3447,56 @@ impl HostHeap {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Releases any host descriptor slot currently keeping one of `raw_ptrs`
+    /// (`ID3D12Resource::as_raw() as usize`) so in-place resources retire
+    /// before their heap and slots re-mirror against the replacement copy.
+    pub(crate) fn unmake_resources(&self, raw_ptrs: &[usize]) -> u64 {
+        if raw_ptrs.is_empty() {
+            return 0;
+        }
+        use windows::core::Interface;
+        let mut remade = 0u64;
+        for (idx, mutex) in self.kept.iter().enumerate() {
+            let slot = idx as u32;
+            if slot < self.count && self.made.get(slot).is_none_or(|k| k == 0) {
+                continue;
+            }
+            let matched = {
+                let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().is_some_and(|r| raw_ptrs.contains(&(r.as_raw() as usize)))
+            };
+            if !matched {
+                continue;
+            }
+            if slot < self.count {
+                let _made = self.made.lock(slot);
+                let still_matched = {
+                    let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().is_some_and(|r| raw_ptrs.contains(&(r.as_raw() as usize)))
+                };
+                if still_matched {
+                    self.unmake(slot);
+                    self.changed.put(slot);
+                    remade += 1;
+                }
+            } else {
+                let old = {
+                    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|r| raw_ptrs.contains(&(r.as_raw() as usize))) {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = old {
+                    crate::host::retire_resource(old);
+                    remade += 1;
+                }
+            }
+        }
+        remade
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever

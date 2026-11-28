@@ -89,19 +89,94 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// The most title memory in place at once, in bytes
-/// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
-/// memory, also those the title never touched.
+/// Whether contiguous runs of committed physical-page pool sections are opened
+/// zero-copy via `OpenExistingHeapFromFileMapping` (`VICTORY_POOL_INPLACE`,
+/// default on whenever `VICTORY_INPLACE >= 1`).
+pub(crate) fn pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_INPLACE").is_none_or(|v| v != "0"))
+}
+
+/// Whether committed private memory ranges are opened zero-copy via
+/// `OpenExistingHeapFromAddress1` (`VICTORY_PRIVATE_INPLACE`, default on
+/// whenever `VICTORY_INPLACE >= 1`).
+pub(crate) fn private_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRIVATE_INPLACE").is_none_or(|v| v != "0"))
+}
+
+/// The most private title memory in place at once, in bytes
+/// (`VICTORY_INPLACE_MB`, 4096): opening private memory locks its pages into
+/// the PC's memory, also those the title never touched. (`SEC_COMMIT` section
+/// heaps lock zero working set until touched and are not capped here.)
 fn most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
 }
 
-/// In place now: windows and their bytes, title buffers and their bytes;
-/// then, since the start: asks turned down because the memory is a view
-/// or not private memory committed whole, because the host refused,
-/// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// 64 KiB blocks that have ever hosted an in-place placement, so
+/// [`title_memory_freeing`] returns locklessly in ~2 ns on unrelated unmaps.
+static INPLACE_BLOCKS: crate::watch::Bits = crate::watch::Bits::new();
+
+fn mark_inplace_blocks(start: u64, len: u64) {
+    let first = (start / K64 as u64) as usize;
+    let last = (start.saturating_add(len.max(1)).div_ceil(K64 as u64)) as usize;
+    for block in first..last {
+        INPLACE_BLOCKS.set(block);
+    }
+}
+
+/// 64 KiB-aligned ranges `(at, bytes)` whose in-place `Shadow` was evicted
+/// because their backing mapping changed or was freed: subsequent asks fall
+/// back to a normal host copy so dynamic ring slots do not churn descriptors.
+const CHURNED_MOST: usize = 16_384;
+static CHURNED: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64)>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_churned(start: u64, len: u64) {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = start.saturating_add(len.max(1)).next_multiple_of(K64 as u64).saturating_sub(at);
+    let mut set = CHURNED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() < CHURNED_MOST {
+        set.insert((at, bytes));
+    }
+}
+
+fn is_churned(at: u64, bytes: u64) -> bool {
+    let set = CHURNED.lock().unwrap_or_else(|e| e.into_inner());
+    set.as_ref().is_some_and(|s| s.contains(&(at, bytes)))
+}
+
+/// Counters for active in-place placements and fallbacks:
+/// 0..4 = private windows, bytes, buffers, bytes;
+/// 4..8 = turned down, host-refused, over VICTORY_INPLACE_MB, let go on remap;
+/// 8..12 = pool-section windows, bytes, buffers, bytes.
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Snapshot of zero-copy stats for diagnostics (`copystat`):
+/// `[windows, window_bytes, pool_windows, pool_window_bytes, private_windows, private_window_bytes, buffers, buffer_bytes, turned_down, let_go]`.
+pub(crate) fn stats_snapshot() -> [u64; 10] {
+    let priv_w = STATS[0].load(Ordering::Relaxed);
+    let priv_wb = STATS[1].load(Ordering::Relaxed);
+    let priv_b = STATS[2].load(Ordering::Relaxed);
+    let priv_bb = STATS[3].load(Ordering::Relaxed);
+    let pool_w = STATS[8].load(Ordering::Relaxed);
+    let pool_wb = STATS[9].load(Ordering::Relaxed);
+    let pool_b = STATS[10].load(Ordering::Relaxed);
+    let pool_bb = STATS[11].load(Ordering::Relaxed);
+    [
+        priv_w + pool_w,
+        priv_wb + pool_wb,
+        pool_w,
+        pool_wb,
+        priv_w,
+        priv_wb,
+        priv_b + pool_b,
+        priv_bb + pool_bb,
+        STATS[4].load(Ordering::Relaxed),
+        STATS[7].load(Ordering::Relaxed),
+    ]
+}
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -111,6 +186,8 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// True when placed inside a committed section heap (`From::Section`).
+    pub(crate) from_section: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +204,68 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, from_section: false })
+}
+
+/// Places a buffer over `[start, start + len)` when the entire aligned 64 KiB
+/// span is a contiguous run (`Cover::Run`) of a `SEC_COMMIT` physical-page
+/// section, opening the section heap once and caching it across views.
+pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Result<Option<Placed>, windows::core::Error> {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let bias = start - at;
+    let (section, sec_offset, cached_heap) = {
+        let v = views();
+        let Cover::Run(section, sec_offset) = cover_in(&v.views, at as usize, bytes as usize) else {
+            return Ok(None);
+        };
+        if !sec_offset.is_multiple_of(K64 as u64) {
+            return Ok(None);
+        }
+        let committed = v.sections.iter().find(|s| s.0 == section).is_some_and(|s| s.2);
+        if !committed {
+            return Ok(None);
+        }
+        let cached = v.heaps.iter().find(|h| h.0 == section).map(|h| h.1.clone());
+        (section, sec_offset, cached)
+    };
+    let heap = match cached_heap {
+        Some(Some(heap)) => heap,
+        Some(None) => return Ok(None),
+        None => {
+            let opened = open(device, From::Section(section));
+            let mut v = views_mut();
+            if let Some(existing) = v.heaps.iter().find(|h| h.0 == section) {
+                match &existing.1 {
+                    Some(heap) => heap.clone(),
+                    None => return Ok(None),
+                }
+            } else {
+                match opened {
+                    Ok(heap) => {
+                        v.heaps.push((section, Some(heap.clone())));
+                        heap
+                    }
+                    Err(e) => {
+                        v.heaps.push((section, None));
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    };
+    let buffer = place(device, &heap, sec_offset, bytes)?;
+    // Re-verify under `views()` after placing so a concurrent `views_gone`
+    // cannot slip past before the caller inserts into `LOOSE`/`BUFFERS`.
+    {
+        let v = views();
+        if cover_in(&v.views, at as usize, bytes as usize) != Cover::Run(section, sec_offset) {
+            return Ok(None);
+        }
+    }
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
+    Ok(Some(Placed { buffer, heap, gpu, bias, from_section: true }))
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -137,55 +275,115 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    if is_churned(at, bytes) {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
-        STATS[6].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
-        Ok(placed) => {
-            let at = if window { 0 } else { 2 };
-            STATS[at].fetch_add(1, Ordering::Relaxed);
-            STATS[at + 1].fetch_add(len, Ordering::Relaxed);
-            Some(placed)
-        }
-        Err(None) => {
-            STATS[4].fetch_add(1, Ordering::Relaxed);
-            None
-        }
-        Err(Some(e)) => {
-            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
+    match cover(at as usize, bytes as usize) {
+        Cover::Run(..) => {
+            if !pool_on() {
+                STATS[4].fetch_add(1, Ordering::Relaxed);
+                return None;
             }
+            match place_section(&host.device, start, len) {
+                Ok(Some(placed)) => {
+                    mark_inplace_blocks(at, bytes);
+                    let slot = if window { 8 } else { 10 };
+                    STATS[slot].fetch_add(1, Ordering::Relaxed);
+                    STATS[slot + 1].fetch_add(len, Ordering::Relaxed);
+                    Some(placed)
+                }
+                Ok(None) => {
+                    STATS[4].fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                Err(e) => {
+                    if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "pool section memory not opened in place: a copy instead");
+                    }
+                    None
+                }
+            }
+        }
+        Cover::None => {
+            if !private_on() {
+                STATS[4].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + bytes > most() {
+                STATS[6].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match place_part(&host.device, start, len) {
+                Ok(placed) => {
+                    mark_inplace_blocks(at, bytes);
+                    let slot = if window { 0 } else { 2 };
+                    STATS[slot].fetch_add(1, Ordering::Relaxed);
+                    STATS[slot + 1].fetch_add(len, Ordering::Relaxed);
+                    Some(placed)
+                }
+                Err(None) => {
+                    STATS[4].fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                Err(Some(e)) => {
+                    if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
+                    }
+                    None
+                }
+            }
+        }
+        Cover::Scattered | Cover::Holes => {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
             None
         }
     }
 }
 
 /// What [`place_for`] gave is gone.
-pub(crate) fn gone(window: bool, bytes: u64) {
-    let at = if window { 0 } else { 2 };
-    STATS[at].fetch_sub(1, Ordering::Relaxed);
-    STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+pub(crate) fn gone(window: bool, bytes: u64, from_section: bool) {
+    let slot = match (from_section, window) {
+        (true, true) => 8,
+        (true, false) => 10,
+        (false, true) => 0,
+        (false, false) => 2,
+    };
+    STATS[slot].fetch_sub(1, Ordering::Relaxed);
+    STATS[slot + 1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: what is in place there
 /// is let go (the tables forget it; its heap goes when the last list and
-/// slot that hold it do). Called for memory the runtime maps anew; for
-/// the runtime to call before the title's own `VirtualFree` once it takes
-/// that call over.
+/// slot that hold it do). Called for memory the runtime maps anew or frees.
 pub fn title_memory_freeing(at: usize, len: usize) {
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    if len == 0 {
         return;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
-    STATS[7].fetch_add(gone, Ordering::Relaxed);
+    let first = at / K64;
+    let last = at.saturating_add(len).div_ceil(K64);
+    if !INPLACE_BLOCKS.any(first, last) {
+        return;
+    }
+    if STATS[0].load(Ordering::Relaxed)
+        + STATS[2].load(Ordering::Relaxed)
+        + STATS[8].load(Ordering::Relaxed)
+        + STATS[10].load(Ordering::Relaxed)
+        == 0
+    {
+        return;
+    }
+    let (gone, had_private) = crate::shadow::in_place_let_go(at as u64, len as u64);
+    if gone > 0 {
+        STATS[7].fetch_add(gone, Ordering::Relaxed);
+    }
+    if had_private {
+        crate::host::settle_and_bury_now();
+    }
 }
 
 /// The line of what is in place, every ten seconds while [`level`] is on.
@@ -196,18 +394,22 @@ fn say() {
     if now < last + 10_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
-    let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let s = stats_snapshot();
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place: {} windows {} MB ({} pool {} MB, {} private {} MB), {} title buffers {} MB (no copy, no refresh, no copy-back); \
+         turned down: {} (view/scattered/holes/disabled/churned), {} refused by host, {} over VICTORY_INPLACE_MB; {} let go because memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
         s[4],
-        s[5],
+        s[5] >> 20,
         s[6],
-        s[7]
+        s[7] >> 20,
+        s[8],
+        STATS[5].load(Ordering::Relaxed),
+        STATS[6].load(Ordering::Relaxed),
+        s[9],
     );
 }
 
@@ -278,6 +480,9 @@ struct Views {
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
+    /// Opened D3D12 heaps per `SEC_COMMIT` section handle (`None` if host
+    /// refused), cached so [`place_section`] opens each pool section at most once.
+    heaps: Vec<(usize, Option<ID3D12Heap>)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -288,6 +493,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
+    heaps: Vec::new(),
 });
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -301,22 +507,35 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
+    let old_heap = {
+        let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
+        // A handle's number given out again: the view was of the section that
+        // had it before (it stays mapped: someone may be writing through it).
+        v.whole.retain(|w| w.0 != section);
+        let old_heap = v.heaps.iter().position(|h| h.0 == section).and_then(|i| v.heaps.swap_remove(i).1);
+        v.sections.push((section, bytes, committed));
+        old_heap
+    };
+    if let Some(heap) = old_heap {
+        crate::host::retire(heap);
+    }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
+/// sees is of it any more, and [`beside`]'s view and cached heap go.
 pub fn title_memory_section_gone(section: usize) {
-    let whole = {
+    let (whole, heap) = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+        let whole = at.map(|i| v.whole.swap_remove(i).1);
+        let heap = v.heaps.iter().position(|h| h.0 == section).and_then(|i| v.heaps.swap_remove(i).1);
+        (whole, heap)
     };
+    if let Some(heap) = heap {
+        crate::host::retire(heap);
+    }
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
@@ -1516,6 +1735,135 @@ mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    fn hardware_adapter_device() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: plain DXGI queries and device creation on the primary hardware GPU.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                idx += 1;
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() {
+                    return device;
+                }
+            }
+            None
+        }
+    }
+
+    /// Runs the full probe on the real hardware adapter (e.g. RTX 5070) plus a
+    /// `SEC_COMMIT` + `MEM_RESET` + `VirtualUnlock` + `OpenExistingHeapFromFileMapping`
+    /// cycle, asserting `GetDeviceRemovedReason` remains `S_OK`.
+    #[test]
+    fn hardware_adapter_probe_and_pool_discard_keep_device_healthy() {
+        let Some(device) = hardware_adapter_device() else {
+            eprintln!("no hardware D3D12 adapter present: skipping hardware probe");
+            return;
+        };
+        if device.cast::<ID3D12Device13>().is_err() {
+            eprintln!("no ID3D12Device13 on hardware adapter: skipping hardware probe");
+            return;
+        }
+        let probe = probe(&device, &|| None, 8);
+        for line in &probe.lines {
+            eprintln!("hw in place probe: {line}");
+        }
+        assert!(probe.part_reads, "hardware GPU must read private in-place memory");
+        assert!(probe.part_writes, "hardware GPU writes must land in private memory");
+        assert!(probe.section_reads && probe.section_writes, "hardware GPU must read/write committed section");
+        assert!(probe.section_outlives_views, "section heap must outlive views on hardware");
+        assert!(probe.reserved_section_refused, "SEC_RESERVE section must be refused");
+
+        // Verify MEM_RESET + VirtualUnlock (pool_discard) alongside an open section heap.
+        // SAFETY: temporary section/views/device resources owned and cleaned up here.
+        unsafe {
+            const N_PAGES: usize = 16;
+            const SIZE: usize = N_PAGES * K64;
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let handle = mem::CreateFileMappingW(
+                invalid,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!handle.is_null(), "CreateFileMappingW SEC_COMMIT failed");
+            let hole = mem::VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                SIZE,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+            .cast::<u8>();
+            assert!(!hole.is_null());
+            mem::VirtualFree(hole.cast(), 4 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+            let view = mem::MapViewOfFile3(
+                handle,
+                process,
+                hole.cast(),
+                (4 * K64) as u64,
+                4 * K64,
+                mem::MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert!(!view.Value.is_null());
+            let heap = open(&device, From::Section(handle as usize)).expect("open SEC_COMMIT heap");
+            let buffer = place(&device, &heap, (4 * K64) as u64, (4 * K64) as u64).expect("place buffer in section heap");
+            let mut rig = Rig::new(&device).expect("create rig");
+
+            fill(hole, 4 * K64, 11);
+            let got = rig.fetch(&buffer, 0, K64).expect("fetch before MEM_RESET");
+            assert!(same(hole, &got));
+
+            // Unmap title view (simulating page freed to pool), discard via lasting view, then remap & reuse.
+            assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            let lasting = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+            assert!(!lasting.Value.is_null());
+            let page4 = lasting.Value.cast::<u8>().add(4 * K64);
+            let _reset = mem::VirtualAlloc(page4.cast(), K64, mem::MEM_RESET, mem::PAGE_READWRITE);
+            mem::VirtualUnlock(page4.cast(), K64);
+            mem::UnmapViewOfFile(lasting);
+
+            let view2 = mem::MapViewOfFile3(
+                handle,
+                process,
+                hole.cast(),
+                (4 * K64) as u64,
+                4 * K64,
+                mem::MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert!(!view2.Value.is_null());
+            fill(hole, K64, 99);
+            let got2 = rig.fetch(&buffer, 0, K64).expect("fetch after MEM_RESET");
+            assert!(same(hole, &got2), "GPU reads fresh bytes after pool_discard MEM_RESET");
+            assert!(device.GetDeviceRemovedReason().is_ok(), "device must stay healthy");
+
+            drop(rig);
+            drop(buffer);
+            drop(heap);
+            mem::UnmapViewOfFile2(process, view2, mem::MEM_PRESERVE_PLACEHOLDER);
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            mem::VirtualFree(hole.add(4 * K64).cast(), 0, mem::MEM_RELEASE);
         }
     }
 }

@@ -587,11 +587,9 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
-fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+/// Drops what waited for submissions up to `finished` (`bury_lag` = `lag`).
+fn bury_with_lag(finished: u64, lag: u64) {
+    let finished = finished.saturating_sub(lag);
     let mut done: Vec<(u64, Retired)> = Vec::new();
     for shard in &RETIRED {
         let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,6 +599,21 @@ fn bury(finished: u64) {
         }
     }
     drop(done);
+}
+
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
+/// numbers come in order, but for threads that overtake each other: one of
+/// those is dropped a little later than it could be.
+fn bury(finished: u64) {
+    bury_with_lag(finished, bury_lag());
+}
+
+/// Settles any queued/in-flight submissions and drops all retired objects
+/// whose submissions have completed (ignoring `bury_lag`), so OS calls like
+/// `VirtualFree` on private in-place heaps do not observe lingering heap refs.
+pub(crate) fn settle_and_bury_now() {
+    settle_now(WHY_SYNC);
+    bury_with_lag(FINISHED.load(Ordering::Acquire), 0);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -2586,6 +2599,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// In-place `Shadow` instances referenced by this list, deduplicated by
+    /// `Arc::as_ptr` and released when the list is reset.
+    in_place_kept: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    in_place_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7865,6 +7882,16 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Keeps an in-place `Shadow` alive until this list is reset without
+    /// enqueuing a `Step::Refresh` (zero copy, zero submit-thread work).
+    pub(crate) fn keep_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let mut d = self.deferred();
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        if d.in_place_kept.insert(ptr) {
+            d.in_place_shadows.push(shadow.clone());
         }
     }
 

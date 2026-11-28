@@ -105,9 +105,10 @@ pub(crate) struct Shadow {
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
-    /// and the bytes from the buffer's first byte to `start` (the heap
-    /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// the bytes from the buffer's first byte to `start` (the heap begins on
+    /// a 64 KiB line; a title buffer need not), and whether the heap backs a
+    /// committed physical-page section (`true`) vs private memory (`false`).
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, bool)>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2787,9 +2788,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
-        if self.place.is_some() {
+        if let Some((_, _, from_section)) = self.place {
             // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            crate::inplace::gone(self.window, self.len, from_section);
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3444,13 +3445,17 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((placed.heap, placed.bias, placed.from_section));
         shadow
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() {
+            list.keep_in_place(self);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3518,11 +3523,14 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        // shortcut: another host copy of the same bytes (a title buffer
-        // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
+        // compare, and nothing to copy back. Under `VICTORY_LATE_WAIT` we still
+        // record `defer_gpu_write` so flight hazards track the written range.
         if self.place.is_some() {
+            if crate::host::late() {
+                self.written.store(true, Ordering::Relaxed);
+                let len = len.min(self.left(address));
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5808,32 +5816,46 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+pub(crate) fn in_place_let_go(at: u64, len: u64) -> (u64, bool) {
+    use windows::core::Interface;
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .range(..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
+    let mut took_buffer = false;
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
+                took_buffer = true;
             }
         }
     }
+    if took_buffer {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
+    let had_private = gone.iter().any(|s| s.place.as_ref().is_some_and(|p| !p.2));
+    for s in &gone {
+        if s.place.as_ref().is_some_and(|p| p.2) {
+            crate::inplace::note_churned(s.start, s.len);
+        }
+    }
+    let raw_ptrs: Vec<usize> = gone.iter().map(|s| s.buffer.as_raw() as usize).collect();
+    crate::descriptor::unmake_buffer_resources(&raw_ptrs);
     let n = gone.len() as u64;
     for shadow in gone {
         crate::host::retire(shadow);
     }
-    n
+    (n, had_private)
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,

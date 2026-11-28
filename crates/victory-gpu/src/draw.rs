@@ -1774,6 +1774,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
+        if shadow.in_place() && !written {
+            return None;
+        }
         Some(((shadow, address, address + len), written))
     };
     // Some slots at a time, on several threads.

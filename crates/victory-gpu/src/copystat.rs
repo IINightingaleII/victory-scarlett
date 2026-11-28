@@ -1018,12 +1018,22 @@ fn log_memory() {
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
+    let inplace = crate::inplace::stats_snapshot();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         memory that is in more than one window, and is copied once for each); windows in place \
+         (zero-copy): {} alive {:.0} MB ({} pool {:.0} MB, {} private {:.0} MB; {} turned down, \
+         {} let go on remap); host lists never reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
+        inplace[0],
+        mb(inplace[1]),
+        inplace[2],
+        mb(inplace[3]),
+        inplace[4],
+        mb(inplace[5]),
+        inplace[8],
+        inplace[9],
         lists[3],
     );
 }

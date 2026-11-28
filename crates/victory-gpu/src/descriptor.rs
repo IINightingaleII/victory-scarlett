@@ -679,6 +679,25 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Drops host descriptor slot references to any retired in-place resource
+/// in `raw_ptrs` (`ID3D12Resource::as_raw() as usize`) across all live
+/// shader-visible heaps before those buffers' backing heaps are retired.
+#[cfg(windows)]
+pub(crate) fn unmake_buffer_resources(raw_ptrs: &[usize]) {
+    if raw_ptrs.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // `SHADER_HEAPS.write()`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.unmake_resources(raw_ptrs);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
