@@ -53,6 +53,40 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // DLSS Super Resolution (`VICTORY_DLSS_MODE`, off by default): Streamline
+    // is loaded before the host GPU and the title's imports, and fails soft.
+    // Series S only: there the title upscales through its FidelityFX, whose
+    // upscale dispatches DLSS takes; Series X renders through its own
+    // temporal pass, which nothing here patches.
+    // A setting it cannot read leaves DLSS off; the run goes on.
+    let dlss_asked = victory_hle::streamline::Asked::from_env()
+        .inspect_err(|why| {
+            println!("upscaling      DLSS off: {why}");
+        })
+        .ok();
+    if let Some(dlss_asked) = &dlss_asked
+        && let Some(mode) = dlss_asked.mode
+    {
+        let on = match console {
+            Console::SeriesS => victory_hle::streamline::init(dlss_asked),
+            Console::SeriesX => {
+                victory_hle::streamline::not_started("Series X: no FidelityFX path");
+                false
+            }
+        };
+        println!(
+            "upscaling      DLSS {} ({}){}",
+            if on { "on" } else { "asked, not available" },
+            mode.name(),
+            match console {
+                Console::SeriesX =>
+                    ": Series X renders through its own temporal pass (DLSS is Series S only for now)",
+                Console::SeriesS if !on =>
+                    ": the title's own FidelityFX upscales (see the log for why)",
+                Console::SeriesS => "",
+            }
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -162,7 +196,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // The title's FidelityFX calls go through ours when DLSS is on (bound as
+    // before otherwise).
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
