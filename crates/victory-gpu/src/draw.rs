@@ -1808,6 +1808,55 @@ impl State {
         }
     }
 
+    pub(crate) fn view_heap(&self) -> This {
+        self.heaps[0] as This
+    }
+
+    /// Ensures the title's shader-visible descriptor heaps (or host fallbacks)
+    /// are bound on `list`, updating cached heap/root tracking for [`bind`].
+    pub(crate) fn ensure_heaps(&mut self, list: &HostList) {
+        if self.host_heaps_set && self.host_heaps == self.heaps {
+            return;
+        }
+        let mut view_heap: Option<ID3D12DescriptorHeap> = None;
+        let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+        for &h in &self.heaps {
+            if h == 0 {
+                continue;
+            }
+            let title_heap = crate::descriptor::heap(h as This);
+            if let Some(host_heap) = title_heap.host() {
+                if title_heap.samplers() {
+                    sampler_heap = Some(host_heap.heap.clone());
+                } else {
+                    view_heap = Some(host_heap.heap.clone());
+                }
+            }
+        }
+        if view_heap.is_none() {
+            view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
+        }
+        if sampler_heap.is_none() {
+            sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
+        }
+        let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+        if let Some(h) = view_heap {
+            list.keep(&h);
+            heaps.push(Some(h));
+        }
+        if let Some(h) = sampler_heap {
+            list.keep(&h);
+            heaps.push(Some(h));
+        }
+        if !heaps.is_empty() {
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+        }
+        self.host_heaps = self.heaps;
+        self.host_heaps_set = true;
+        self.host_roots = [0; 2];
+    }
+
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         set(self.roots(compute), slot, Root::Table(handle));
     }
@@ -2616,45 +2665,7 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        if !self.host_heaps_set || self.host_heaps != self.heaps {
-            let mut view_heap: Option<ID3D12DescriptorHeap> = None;
-            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
-            for &h in &self.heaps {
-                if h == 0 {
-                    continue;
-                }
-                let title_heap = crate::descriptor::heap(h as This);
-                if let Some(host_heap) = title_heap.host() {
-                    if title_heap.samplers() {
-                        sampler_heap = Some(host_heap.heap.clone());
-                    } else {
-                        view_heap = Some(host_heap.heap.clone());
-                    }
-                }
-            }
-            if view_heap.is_none() {
-                view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
-            }
-            if sampler_heap.is_none() {
-                sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
-            }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if !heaps.is_empty() {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
-            }
-            self.host_heaps = self.heaps;
-            self.host_heaps_set = true;
-            self.host_roots = [0; 2];
-        }
+        self.ensure_heaps(list);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {

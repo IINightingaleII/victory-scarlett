@@ -1240,10 +1240,12 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
+extern "system" fn void_noop(_: This) {}
+
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 19] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1254,7 +1256,11 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
-    (26, desc as *const ()),                 // 0xd0
+    (21, object::ignore as *const ()),       // 0xa8 (0xb8 newer) SuspendX
+    (22, object::ignore as *const ()),       // 0xb0 (0xc0 newer) ResumeX
+    (24, void_noop as *const ()),            // 0xc0 (0xd0 newer) InvalidateGraphicsTLBX
+    (25, void_noop as *const ()),            // 0xc8 (0xd8 newer) KickoffX
+    (26, desc as *const ()),                 // 0xd0 (0xe0 newer)
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
@@ -1354,8 +1360,27 @@ mod tests {
         let (old, new) = (queue_table(false), queue_table(true));
         assert_eq!(old[10], new[10]); // submission stays at 0x50
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
+        assert_eq!(old[21], new[23]); // SuspendX 0xa8 → 0xb8
+        assert_eq!(old[22], new[24]); // ResumeX 0xb0 → 0xc0
+        assert_eq!(old[24], new[26]); // InvalidateGraphicsTLBX 0xc0 → 0xd0
+        assert_eq!(old[25], new[27]); // KickoffX 0xc8 → 0xd8
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let table = unsafe { *q.cast::<*const *const ()>() };
+        let (suspend_slot, resume_slot, inv_slot, kickoff_slot) = if table == NEWER_FUNCTIONS.0.as_ptr() {
+            (0xb8, 0xc0, 0xd0, 0xd8)
+        } else {
+            (0xa8, 0xb0, 0xc0, 0xc8)
+        };
+        assert_eq!(slot::<extern "system" fn(This, u32) -> HRESULT>(q, suspend_slot)(q, 0), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(q, resume_slot)(q), S_OK);
+        slot::<extern "system" fn(This)>(q, inv_slot)(q);
+        slot::<extern "system" fn(This)>(q, kickoff_slot)(q);
     }
 
     #[test]

@@ -47,6 +47,12 @@ Updated: 2026-11-28 | Branch: `scarlett-fox` (building on `f3469af` + `9b14041`)
    - `VICTORY_MAP_DEFER=1`, `VICTORY_REMAP_SAME=1`, `VICTORY_DSTORAGE_WORKERS=physical`, `VICTORY_KEEP_FREED=0` enabled in `scripts/play-scarlett.ps1`.
    - `F11` / `Alt+Enter` borderless fullscreen toggle (`VICTORY_FULLSCREEN_KEY`, default ON unless `=0`) in `crates/victory-gpu/src/shell.rs`, `crates/victory-hle/src/modules/lifecycle.rs`, and `crates/victory-gpu/src/host.rs` to allow Windows Independent Flip without disturbing the default windowed start.
    - Offline PSO cache warming via `victory.exe warm --used` against `known-pipelines.bin` (`3,744` drawn pipelines of `83,596` known warmed in `646 s`; `0` failed/`0` crashed, median `152.6 ms`, p90 `3,729 ms`, max `40,061 ms`, `6,069 s` CPU compiler work saved).
+3. **D3D12.X Vtable & 5-Shader Audit (`2026-10` GDKX Reference Verification):**
+   - **Live unimplemented COM slot warnings fixed:**
+     - `pipeline state` `0x58` (`GetInformationX`, called by FSR upscaler pass setup with `SCRATCH_SIZE_PER_WAVE_IN_UNITS_OF_256DW`): returns a static 4-byte zero `ID3DBlob` (`S_OK`), and `0x60` (`SetOptionX`) returns `S_OK`.
+     - `command list` `0x1a8` / `0x1b0` (`ClearUnorderedAccessViewUint` / `ClearUnorderedAccessViewFloat`, called by FSR upscaler clear passes): implemented via `Host::uav_cpu_slot` + `descriptor::clear_uav` + `list::clear_uav` (with `list::thin` snapshot/replay parity) instead of silently dropping UAV clears; void `0x1b8`–`0x1d0` (`DiscardResource`, `SetMarker`, `BeginEvent`, `EndEvent`) and `0x1d8`/`0x1e0` (`InsertGpuMarker`/`InsertTimingMarker` on newer lists) wired to `ignored_state`.
+     - `command queue` `0xb8` / `0xc0` (`SuspendX` / `ResumeX`) and void `0xd0`/`0xd8` (`InvalidateGraphicsTLBX` / `KickoffX`) wired cleanly.
+   - **5 unsupported `a descriptor read only as data` shaders:** Verified with `VICTORY_DESC_WHY=1` — all 5 dynamically index `RootType::ResourceHeap` (`s_load_dwordx4`, dynamic lane index) to read raw buffer addresses (ray-tracing/BVH walk) and had **0 binds across all recorded playtest sessions**, so `victory-shader` was left untouched to keep all `25,689` cached shaders and `3,744` warmed PSOs valid.
 
 ---
 

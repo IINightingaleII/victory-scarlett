@@ -161,6 +161,27 @@ fn mirror(handle: u64) {
     }
 }
 
+/// Resolves live GPU/CPU host handles and target info for `ClearUnorderedAccessView*`.
+#[cfg(windows)]
+pub(crate) fn clear_uav(
+    view_heap: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+) -> Option<host::ClearUavTarget> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heap_ref = if !view_heap.is_null() {
+        Some(heap(view_heap))
+    } else {
+        heaps
+            .iter()
+            .find(|&&(start, end, _)| (start..end).contains(&gpu_handle))
+            // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS.write()`.
+            .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+    };
+    host::clear_uav_target(heap_ref, gpu_handle, cpu_handle, resource)
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {

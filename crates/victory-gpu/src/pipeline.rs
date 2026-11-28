@@ -806,12 +806,75 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
-/// IUnknown 3, object 4, device child 1, pipeline 3.
+const BLOB_IID: Iid = guid(
+    0x8ba5fb08,
+    0x5195,
+    0x40e2,
+    [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
+);
+const BLOB_IIDS: [Iid; 1] = [BLOB_IID];
+
+#[repr(C)]
+struct StaticBlob {
+    table: *const *const (),
+}
+// SAFETY: points to immutable static vtable and bytes.
+unsafe impl Sync for StaticBlob {}
+
+static ZERO_SCRATCH_WORDS: u32 = 0;
+
+extern "system" fn blob_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let found = object::is(iid, &BLOB_IIDS).then_some(this);
+    object::answer(PIPELINE, iid, found, out)
+}
+extern "system" fn blob_ref(_: This) -> u32 {
+    1
+}
+extern "system" fn blob_pointer(_: This) -> *const core::ffi::c_void {
+    (&raw const ZERO_SCRATCH_WORDS).cast()
+}
+extern "system" fn blob_size(_: This) -> usize {
+    size_of::<u32>()
+}
+
+static BLOB_FUNCTIONS: Table<5> = Table([
+    blob_query as *const (),
+    blob_ref as *const (),
+    blob_ref as *const (),
+    blob_pointer as *const (),
+    blob_size as *const (),
+]);
+
+static ZERO_SCRATCH_BLOB: StaticBlob = StaticBlob {
+    table: BLOB_FUNCTIONS.0.as_ptr(),
+};
+
+/// `ID3D12PipelineState::GetInformationX(info, extra_options, ppBlob)`:
+/// FSR / compute titles query `info == 0` (`SCRATCH_SIZE_PER_WAVE_IN_UNITS_OF_256DW`)
+/// and read one `u32` from the returned blob. Host D3D12 manages wave scratch
+/// itself, so returning `0` cleanly satisfies the query without warning noise.
+extern "system" fn get_information_x(_: This, info: u32, _extra: u64, out: *mut This) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: caller passed a writable out-pointer.
+    unsafe { out.write(std::ptr::null()) };
+    if info == 0 {
+        // SAFETY: as above; `ZERO_SCRATCH_BLOB` is static and immutable.
+        unsafe { out.write((&raw const ZERO_SCRATCH_BLOB).cast()) };
+        return object::S_OK;
+    }
+    object::E_NOTIMPL
+}
+
+/// IUnknown 3, object 4, device child 1, pipeline 6.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = get_information_x as *const (); // 0x58
+    f[12] = object::ignore as *const (); // 0x60 SetOptionX
     Table(f)
 };
 
@@ -970,5 +1033,43 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[test]
+    fn get_information_x_returns_zero_scratch_blob_and_set_option_succeeds() {
+        use super::*;
+        use crate::object::{E_NOTIMPL, S_OK, slot};
+
+        let ms = [9u8; 7];
+        let mut stream = vec![0u8; 0x2b0];
+        let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x10, 24);
+        put(0x18, ms.as_ptr() as u64);
+        put(0x20, ms.len() as u64);
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+
+        let get_info = slot::<extern "system" fn(This, u32, u64, *mut This) -> HRESULT>(p, 0x58);
+        assert_eq!(get_info(p, 0, 0, std::ptr::null_mut()), E_INVALIDARG);
+
+        let mut blob = std::ptr::null();
+        assert_eq!(get_info(p, 0, 0, &mut blob), S_OK);
+        assert!(!blob.is_null());
+        let ptr = slot::<extern "system" fn(This) -> *const u32>(blob, 0x18)(blob);
+        let size = slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob);
+        assert_eq!(size, 4);
+        // SAFETY: `blob_pointer` points to `ZERO_SCRATCH_WORDS` (`u32`).
+        assert_eq!(unsafe { ptr.read() }, 0);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob), 1);
+
+        assert_eq!(get_info(p, 1, 0, &mut blob), E_NOTIMPL);
+        assert!(blob.is_null());
+
+        let set_option = slot::<extern "system" fn(This, u32, u64, u32, This) -> HRESULT>(p, 0x60);
+        assert_eq!(set_option(p, 0, 0, 0, std::ptr::null()), S_OK);
     }
 }

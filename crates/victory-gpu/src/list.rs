@@ -1543,6 +1543,107 @@ extern "system" fn clear_dsv(
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
+/// `ClearUnorderedAccessViewUint` (`0x1a8`) and `ClearUnorderedAccessViewFloat` (`0x1b0`).
+fn clear_uav<const FLOAT: bool>(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    #[cfg(feature = "diagnostics")]
+    let _timed = TitleOp::begin(
+        this,
+        crate::host::passtimes::Kind::TitleClear,
+        if FLOAT { "clear_uav_float" } else { "clear_uav_uint" },
+    );
+    if gpu_handle == 0 || values.is_null() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        with_state(this, |list, state| {
+            state.ensure_heaps(list);
+            let Some(target) =
+                crate::descriptor::clear_uav(state.view_heap(), gpu_handle, cpu_handle, resource)
+            else {
+                return;
+            };
+            if let Some((shadow, address, len)) = target.buffer {
+                shadow.refresh(list, address, len);
+                shadow.gpu_writes(list, address, len);
+            } else if !target.title_resource.is_null() {
+                if !list.twin_use(target.title_resource, true, true) {
+                    ensure_state(list, target.title_resource, UNORDERED_ACCESS);
+                }
+                crate::texture::card_writes(
+                    list,
+                    target.title_resource,
+                    &target.host_resource,
+                    target.mip,
+                );
+                crate::texture::host_written(target.title_resource);
+            }
+            let rects: &[windows::Win32::Foundation::RECT] = if count > 0 && !rects.is_null() {
+                // SAFETY: the title passes `count` rectangles laid out as `RECT`.
+                unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+            } else {
+                &[]
+            };
+            list.keep(&target.host_resource);
+            // SAFETY: open list with heaps bound; live GPU/CPU UAV descriptors, host resource, and 4 clear values.
+            unsafe {
+                if FLOAT {
+                    list.list.ClearUnorderedAccessViewFloat(
+                        target.gpu_handle,
+                        target.cpu_handle,
+                        &target.host_resource,
+                        &*values.cast::<[f32; 4]>(),
+                        rects,
+                    );
+                } else {
+                    list.list.ClearUnorderedAccessViewUint(
+                        target.gpu_handle,
+                        target.cpu_handle,
+                        &target.host_resource,
+                        &*values,
+                        rects,
+                    );
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (this, gpu_handle, cpu_handle, resource, values, count, rects);
+}
+
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav::<false>(this, gpu_handle, cpu_handle, resource, values, count, rects);
+}
+
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav::<true>(this, gpu_handle, cpu_handle, resource, values.cast(), count, rects);
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2379,7 +2480,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 58] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2420,6 +2521,12 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8 ClearUnorderedAccessViewUint
+    (54, clear_uav_float as *const ()),           // 0x1b0 ClearUnorderedAccessViewFloat
+    (55, ignored_state as *const ()),             // 0x1b8 DiscardResource
+    (56, ignored_state as *const ()),             // 0x1c0 SetMarker
+    (57, ignored_state as *const ()),             // 0x1c8 BeginEvent
+    (58, ignored_state as *const ()),             // 0x1d0 EndEvent
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -2464,7 +2571,9 @@ const fn newer_slot(slot: usize) -> usize {
 /// called from the title's state flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
-const NEWER_METHODS: [(usize, *const ()); 3] = [
+const NEWER_METHODS: [(usize, *const ()); 5] = [
+    (59, ignored_state as *const ()), // 0x1d8 InsertGpuMarker
+    (60, ignored_state as *const ()), // 0x1e0 InsertTimingMarker
     (142, ignored_state as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
@@ -2567,6 +2676,43 @@ mod tests {
         resolve_queries(list, null, 0, 0, 2, buffer, u64::MAX - 8);
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         for object in [buffer, list, allocator] {
+            assert_eq!(release(object), 0);
+        }
+    }
+
+    #[test]
+    fn uav_clears_and_marker_slots_match_gdkx_layouts() {
+        let (old, new) = (list_table(false), list_table(true));
+        assert_eq!(old[53], clear_uav_uint as *const ());
+        assert_eq!(old[54], clear_uav_float as *const ());
+        assert_eq!(new[53], clear_uav_uint as *const ());
+        assert_eq!(new[54], clear_uav_float as *const ());
+        for s in 55..=58 {
+            assert_eq!(old[s], ignored_state as *const ());
+            assert_eq!(new[s], ignored_state as *const ());
+        }
+        assert_eq!(new[59], ignored_state as *const ());
+        assert_eq!(new[60], ignored_state as *const ());
+        assert_eq!(new[61], execute_indirect as *const ());
+
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let zeros = [0u32; 4];
+        let fzeros = [0.0f32; 4];
+        slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect)>(list, 0x1a8)(
+            list, 0, 0, null, &zeros, 0, std::ptr::null(),
+        );
+        slot::<extern "system" fn(This, u64, u64, This, *const [f32; 4], u32, *const Rect)>(list, 0x1b0)(
+            list, 0, 0, null, &fzeros, 0, std::ptr::null(),
+        );
+        slot::<extern "system" fn(This)>(list, 0x1c0)(list);
+        slot::<extern "system" fn(This)>(list, 0x1c8)(list);
+        slot::<extern "system" fn(This)>(list, 0x1d0)(list);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator] {
             assert_eq!(release(object), 0);
         }
     }

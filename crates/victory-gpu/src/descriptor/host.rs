@@ -4560,6 +4560,76 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// Resolved host handles and resource metadata for `ClearUnorderedAccessView*`.
+pub(crate) struct ClearUavTarget {
+    pub(crate) gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub(crate) host_resource: ID3D12Resource,
+    pub(crate) title_resource: crate::object::This,
+    pub(crate) mip: Option<u32>,
+    pub(crate) buffer: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+}
+
+fn uav_mip(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u32> {
+    match desc.ViewDimension {
+        D3D12_UAV_DIMENSION_TEXTURE1D
+        | D3D12_UAV_DIMENSION_TEXTURE1DARRAY
+        | D3D12_UAV_DIMENSION_TEXTURE2D
+        | D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+        | D3D12_UAV_DIMENSION_TEXTURE3D => {
+            // SAFETY: all texture UAV union variants start with `MipSlice: u32`.
+            Some(unsafe { desc.Anonymous.Texture2D.MipSlice })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn clear_uav_target(
+    heap: Option<&super::Heap>,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    title_resource: crate::object::This,
+) -> Option<ClearUavTarget> {
+    let view = (cpu_handle != 0)
+        .then(|| super::view(cpu_handle))
+        .flatten()
+        .or_else(|| (gpu_handle != 0).then(|| super::view(gpu_handle)).flatten())?;
+    let (resolved_res, mip) = match &view {
+        View::Unordered(res, _, desc) => {
+            let r = if !title_resource.is_null() {
+                title_resource
+            } else {
+                *res as crate::object::This
+            };
+            let mip = desc.as_ref().and_then(|w| uav_mip(&uav_desc(w)));
+            (r, mip)
+        }
+        View::Placed(true, ..) => (title_resource, None),
+        _ => return None,
+    };
+    let heap = heap?;
+    let index = heap.index(gpu_handle)?;
+    let host_heap = heap.host()?;
+    let mirror_src = if super::record_at(gpu_handle).is_some() {
+        gpu_handle
+    } else {
+        cpu_handle
+    };
+    host_heap.mirror(index, mirror_src, true)?;
+    let host_gpu = host_heap.gpu_handle(index);
+    let host_cpu = host()?.uav_cpu_slot();
+    let host_resource = make(&view, host_cpu)??;
+    let buffer = buffer_copy(&view);
+    Some(ClearUavTarget {
+        gpu_handle: host_gpu,
+        cpu_handle: host_cpu,
+        host_resource,
+        title_resource: resolved_res,
+        mip,
+        buffer,
+    })
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
