@@ -58,6 +58,28 @@ const ENGINE_VERSION: &CStr = c"VIctory Scarlett 0.1";
 /// The viewport of the upscaling.
 const VIEWPORT_DLSS: u32 = 1;
 
+/// The folder of NVIDIA's files without `VICTORY_STREAMLINE_DIR`: [`DEFAULT_DIR`] under
+/// the current folder, else under the repository the running `victory.exe` sits in
+/// (`target\diag\victory.exe` is two folders below it), so that a DLSS mode saved by the
+/// F1 menu works however the launcher was started. Not found: the first, as before.
+pub fn default_dir() -> PathBuf {
+    let here = std::env::current_dir().ok();
+    let exe = std::env::current_exe().ok();
+    let roots = here.into_iter().chain(
+        exe.iter()
+            .flat_map(|e| e.ancestors().skip(1).take(4).map(Path::to_path_buf)),
+    );
+    find_dir(roots)
+}
+
+fn find_dir(roots: impl IntoIterator<Item = PathBuf>) -> PathBuf {
+    roots
+        .into_iter()
+        .map(|root| root.join(DEFAULT_DIR))
+        .find(|dir| dir.join(INTERPOSER).is_file())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR))
+}
+
 /// What the user asked for, read from the environment once.
 #[derive(Clone, Debug)]
 pub struct Asked {
@@ -93,7 +115,7 @@ impl Asked {
             preset,
             dir: var("VICTORY_STREAMLINE_DIR")
                 .filter(|v| !v.trim().is_empty())
-                .map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
+                .map_or_else(default_dir, PathBuf::from),
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
@@ -686,6 +708,39 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
     (code == 0 && !token.is_null()).then_some(token)
 }
 
+/// Whether DLSS takes the title's upscalings now (`VICTORY_DLSS_ACTIVE`, on unless `0`; the F1
+/// menu switches it while the title runs). Off: the title's own FidelityFX upscales, as it
+/// does when DLSS is not loaded. Only matters when a DLSS mode was set at start.
+fn active_flag() -> &'static AtomicBool {
+    static ACTIVE: OnceLock<AtomicBool> = OnceLock::new();
+    ACTIVE.get_or_init(|| {
+        AtomicBool::new(!std::env::var("VICTORY_DLSS_ACTIVE").is_ok_and(|v| v.trim() == "0"))
+    })
+}
+
+/// The next evaluation starts DLSS's history afresh (it was paused, the title's own ran).
+static RESET_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// Whether DLSS takes the title's upscalings (see [`set_active`]).
+pub fn active() -> bool {
+    active_flag().load(Relaxed)
+}
+
+/// DLSS on or off while the title runs. Back on, the first frame resets DLSS's history, which
+/// is a few frames old by then. No effect when no DLSS mode was set at start.
+pub fn set_active(on: bool) {
+    if active_flag().swap(on, Relaxed) != on {
+        if on {
+            RESET_NEXT.store(true, Relaxed);
+        }
+        tracing::info!(
+            on,
+            "DLSS: switched {} from the settings menu",
+            if on { "on" } else { "off" }
+        );
+    }
+}
+
 /// The upscaling `up` asked for on the title's thread: DLSS records it at
 /// this place of the title's list instead, or the title's own runs.
 pub fn upscale(up: &Upscale) -> Taken {
@@ -694,6 +749,9 @@ pub fn upscale(up: &Upscale) -> Taken {
     }
     if PLAN.get().is_none() {
         return Taken::No("Streamline is not loaded");
+    }
+    if !active() {
+        return Taken::No("DLSS is switched off in the settings menu");
     }
     if !DLSS_READY.load(Acquire) {
         return Taken::No("Streamline has no device yet, or DLSS's functions did not come");
@@ -947,7 +1005,10 @@ fn record(
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    if RESET_NEXT.swap(false, Relaxed) {
+        constants.reset = abi::boolean(true);
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -1034,6 +1095,10 @@ pub fn upscaler_destroyed(context: usize) {
 /// The overlay's DLSS line (`crate::host::panel`) and whether it is a
 /// warning: on, the asked and used mode and render to output size; off, why.
 pub(crate) fn overlay_line() -> (String, bool) {
+    if PLAN.get().is_some() && DLSS_READY.load(Acquire) && !DLSS_GIVEN_UP.load(Relaxed) && !active()
+    {
+        return ("DLSS PAUSED (F1 MENU): GAME FSR UPSCALES".to_owned(), false);
+    }
     let shown = *SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     plan::overlay_text(
         PLAN.get().map(|p| p.mode),
@@ -1041,4 +1106,41 @@ pub(crate) fn overlay_line() -> (String, bool) {
         shown,
         WHY_OFF.get().map(String::as_str),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_folder_is_found_under_any_root_that_has_it() {
+        let base = std::env::temp_dir().join(format!("victory-dlss-dir-{}", std::process::id()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let dir = b.join(DEFAULT_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        // The first root without the file is skipped; none has it: the relative default.
+        assert_eq!(find_dir([a.clone()]), PathBuf::from(DEFAULT_DIR));
+        std::fs::write(dir.join(INTERPOSER), b"x").unwrap();
+        assert_eq!(find_dir([a.clone(), b.clone()]), dir);
+        assert_eq!(find_dir([b, a]), dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dlss_can_be_paused_and_resumed_and_resumes_with_a_reset() {
+        // (Process-wide state: this is the only test that touches it.)
+        assert!(active());
+        set_active(false);
+        assert!(!active());
+        assert!(!RESET_NEXT.load(Relaxed));
+        set_active(true);
+        assert!(active());
+        assert!(
+            RESET_NEXT.swap(false, Relaxed),
+            "a resume resets DLSS's history"
+        );
+        set_active(true);
+        assert!(!RESET_NEXT.load(Relaxed), "no change, no reset");
+    }
 }
