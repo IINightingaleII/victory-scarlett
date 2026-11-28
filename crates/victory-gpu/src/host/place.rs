@@ -79,6 +79,10 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+        fn copy_no_readback() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_NO_READBACK").is_none_or(|v| v != "0"))
+        }
         if !free && self.from.is_none() {
             return None;
         }
@@ -92,8 +96,11 @@ impl Placed {
         if !free {
             return None;
         }
-        copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        let whole = copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
+        if copy_no_readback() {
+            return whole.then_some(bytes);
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)

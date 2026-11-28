@@ -2776,6 +2776,7 @@ impl State {
                     self.user.extend_from_slice(values);
                 }
                 if !self.same_words(compute, param, values) {
+                    list.note_recorded();
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe {
                         if compute {

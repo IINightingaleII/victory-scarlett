@@ -348,8 +348,14 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, paired with their title `[start, end)` range
+/// so [`send_copied`] only upgrades copies overlapping the copy's destination.
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+
+fn send_by_range() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BY_RANGE").is_none_or(|v| v != "0"))
+}
 
 /// (Coder W) `VICTORY_CARD_LISTS=1` (default off; from foxhound 441446d and 8c1fa5d): the copies
 /// in the card's memory whose CPU side changed are taken from a list made as they are touched,
@@ -370,7 +376,11 @@ fn carded(shadow: &Arc<Shadow>) {
     let Some(card) = &shadow.card else {
         return;
     };
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((
+        shadow.start as usize,
+        (shadow.start + shadow.len) as usize,
+        Arc::downgrade(shadow),
+    ));
     if card_lists() {
         let _ = card.me.set(Arc::downgrade(shadow));
         if card.touched.load(Ordering::Acquire) {
@@ -397,7 +407,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -692,7 +702,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
+    carded.retain(|(_, _, weak)| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
@@ -726,7 +736,7 @@ fn card_dirty_listed(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     {
         let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
         if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-            carded.retain(|weak| weak.strong_count() > 0);
+            carded.retain(|(_, _, weak)| weak.strong_count() > 0);
             KEPT.store(carded.len(), Ordering::Relaxed);
         }
     }
@@ -863,9 +873,23 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let dst_end = dst.saturating_add(len);
+    if dst >= dst_end {
+        return;
+    }
+    let targets: Vec<Arc<Shadow>> = if send_by_range() {
+        CARDED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|&(start, end, ref weak)| (end > dst && start < dst_end).then(|| weak.upgrade()).flatten())
+            .collect()
+    } else {
+        carded_copies()
+    };
+    for shadow in targets {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
+        let (from, to) = (dst.max(start), dst_end.min(end));
         if from >= to {
             continue;
         }
@@ -879,7 +903,12 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.

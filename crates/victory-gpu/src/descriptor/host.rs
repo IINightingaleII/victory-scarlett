@@ -80,13 +80,20 @@ impl Slots {
 /// lists were translated by threads of ours: half of what those did, two
 /// thirds of the heaps' records and half of the pass over the buffer views
 /// (profile thin-2).
+/// Shards per-slot `Made` locks and retires descriptor drops across 16 shards
+/// (`VICTORY_LOCK_SPLIT`, default ON unless `0`).
+pub(crate) fn lock_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOCK_SPLIT").is_none_or(|v| v != "0"))
+}
+
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
     locks: [Mutex<()>; Self::LOCKS],
 }
 
 impl Made {
-    const LOCKS: usize = 512;
+    const LOCKS: usize = 1 << 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
@@ -96,7 +103,12 @@ impl Made {
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        let slot = if lock_split() {
+            (index.wrapping_mul(0x9E37_79B1) >> 18) as usize
+        } else {
+            (index as usize) & 511
+        };
+        self.locks[slot].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {

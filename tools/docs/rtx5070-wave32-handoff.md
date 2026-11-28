@@ -54,17 +54,14 @@ Updated: 2026-11-28 | Branch: `scarlett-fox` (changes pushed at `f3469af`, paren
 ## 4. Prioritized Next-Step Roadmap
 *(Cross-referenced with `tools/docs/perf-research-forks.md`, `tools/docs/freeze-analysis.md`, and `tools/docs/memory-audit.md`)*
 
-- **P1 — Cut Shared-Memory Window Copies & `preparing` Refreshes (`35.7 ms` refreshes + `3.4 GB` windows):**
-  1. Quick A/B test with `VICTORY_INPLACE=1` and a strict cap `VICTORY_INPLACE_MB=1536` (`crates/victory-gpu/src/inplace.rs`; capped for 32 GB RAM safety since `OpenExistingHeapFromAddress1` locks pages).
-  2. Evaluate porting `VICTORY_PORT_CONSTANTS=1` (`tools/docs/perf-research-forks.md` #1, 32-bit `185 MB` graphics heap in place) and `VICTORY_POOL_INPLACE` (`perf-research-forks.md` #2, with late-wait safety guard).
+- **P1 — Eliminate Shared-Memory Window Copies & `preparing` Refreshes (`35.7 ms` refreshes + `3.4 GB` windows):**
+  - Note: `VICTORY_INPLACE=1` cannot safely run alone with `late_stage() == 3` (`VICTORY_RELAY=1` default) because shader UAV writes to in-place buffers are not tracked in `Flight` ranges, and `OpenExistingHeapFromAddress1` turns down `Cover != None` page-pool windows anyway while locking untouched private pages into RAM. It should be evaluated together with the late-wait safety guard + `VICTORY_PORT_CONSTANTS=1` (`tools/docs/perf-research-forks.md` #1, 32-bit `185 MB` graphics heap in place) and `VICTORY_POOL_INPLACE` (`perf-research-forks.md` #2, `SEC_COMMIT` sections + `VICTORY_INPLACE_MB` cap).
 - **P2 — Reclaim Never-Reset Command Allocators & Protect Free RAM (`800 MB` floor at 28 min):**
-  1. Port `VICTORY_ALLOCATOR_RENEW=512` (`perf-research-forks.md` #9, Rubenpannen `5df4fb31`, ~70 lines in `host.rs` / `list.rs`) to address the `393` never-reset host lists (`+1,141 MB` private growth).
-  2. A/B test `VICTORY_HEAP_PACK=1` (`tools/docs/memory-audit.md` #5).
+  - *Implemented on `scarlett-fox`:* `VICTORY_ALLOCATOR_RENEW=512` (`crates/victory-gpu/src/host.rs`, `draw.rs`, default `512` on `<= 32 GB` hosts) + `VICTORY_HEAP_PACK=1` (`scripts/play-scarlett.ps1`).
 - **P3 — Trim Submit-Thread Card-Copy & Lock Contention (`14.6 ms` card copies):**
-  1. Port `VICTORY_SEND_BY_RANGE` + `VICTORY_COPY_NO_READBACK` (`perf-research-forks.md` #4, Rubenpannen `e4822e14`, ~80 lines in `shadow.rs` / `host.rs` / `host/place.rs`).
-  2. Port `VICTORY_LOCK_SPLIT` (`perf-research-forks.md` #3, ~200 lines in `descriptor/host.rs` / `host.rs`: sharded `RETIRED`, `Made::LOCKS` `512 -> 16384`, lock-free `Queued` bitset).
-- **P4 — Eliminate First-Encounter PSO Compilation Stutters (`128–431 ms` spikes):**
-  - Run with `VICTORY_PIPELINE_BOOK=1` (`crates/victory-gpu/src/pipeline/known.rs`) and warm with `victory.exe warm --used`.
+  - *Implemented on `scarlett-fox`:* `VICTORY_SEND_BY_RANGE=1` (`shadow.rs`), `VICTORY_COPY_NO_READBACK=1` (`host.rs`, `host/place.rs`), and `VICTORY_LOCK_SPLIT=1` (`descriptor/host.rs` `Made::LOCKS=16384`, `host.rs` 16-shard `RETIRED`).
+- **P4 — Remove First-Encounter PSO Compilation Stutters (`128–431 ms` spikes):**
+  - *Enabled in `scripts/play-scarlett.ps1`:* `VICTORY_PIPELINE_BOOK=1` (`crates/victory-gpu/src/pipeline/known.rs`) to record `known-pipelines.bin`; run `victory.exe warm --used` after sessions to pre-warm D3D12 PSO cache.
 - **P5 — Optional UX Enhancement for Driver Frame Generation (NVIDIA Smooth Motion):**
   - `crates/victory-gpu/src/host.rs` creates a bordered windowed `DXGI_SWAP_EFFECT_FLIP_DISCARD` swapchain without borderless fullscreen or `VS_VERSIONINFO`, preventing Windows Independent Flip & NVIDIA App auto-detection. Adding `F11` / `Alt+Enter` borderless fullscreen + `ALLOW_TEARING` makes driver Smooth Motion / LSFG cleaner.
 

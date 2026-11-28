@@ -137,6 +137,11 @@ $set = [ordered]@{
     # lowering ahead of approximate 32-lane half-tile forms, and test loop limits at covered exits so
     # lanes reconverge before post-loop wave ops (fixes dark rectangular tiles on water)
     VICTORY_WHOLE_SECTIONS = '1'; VICTORY_WAVE_PAIRS_FIRST = '1'; VICTORY_LOOP_EXITS = '1'
+
+    # Long-session RAM relief, submit-thread trims & PSO book (zero shader re-translation)
+    VICTORY_ALLOCATOR_RENEW = '512'; VICTORY_HEAP_PACK = '1'
+    VICTORY_SEND_BY_RANGE = '1'; VICTORY_COPY_NO_READBACK = '1'; VICTORY_LOCK_SPLIT = '1'
+    VICTORY_PIPELINE_BOOK = '1'
 }
 if ($Hooks -and -not $NoHooks) {
     # The memory hooks
