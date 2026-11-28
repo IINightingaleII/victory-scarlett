@@ -70,4 +70,5 @@ Updated: 2026-11-28 | Branch: `scarlett-fox` (changes pushed at `f3469af`, paren
 ## 5. Build, Policy & Safety Checklist for Next Model / Agent
 - **Pinned Rust:** `1.98.1` (`x86_64-pc-windows-msvc`), build with `cargo build --profile diag -p victory --features diagnostics --locked` (rename `target\diag\victory.exe` -> `.old` first if the game is running).
 - **Asset Policy (`docs/asset-policy.md`):** Never paste game symbols, hashes, addresses, binaries, or screenshots into repo/issues/PRs. Always run `cargo xtask policy --staged` before committing.
+- **Session logs:** each launch through `scripts/play-scarlett.ps1` writes victory.exe stdout+stderr to `logs/run-<series-s|series-x>-<yyyyMMdd-HHmmss>.log` (gitignored). Pass `-NoLog` to disable.
 - **Shader cache note:** Do not use text editors on `crates/victory-gpu/src/shader_cache.rs` (contains NUL bytes); `crates/victory-shader/build.rs` auto-tracks `"VICTORY_*"` switch strings via `translation_fingerprint()`.
