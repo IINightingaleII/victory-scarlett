@@ -207,6 +207,60 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     })
 }
 
+/// After how many milliseconds a spare send buffer beyond one warm 64 MiB
+/// buffer is released. `VICTORY_SEND_IDLE_S=<n>` (`0`: never; unset: 5 s
+/// under host-RAM pressure, 15 s otherwise).
+fn idle_ms(pressured: bool) -> Option<u64> {
+    static CONFIGURED: OnceLock<Option<u64>> = OnceLock::new();
+    let configured = *CONFIGURED.get_or_init(|| {
+        std::env::var("VICTORY_SEND_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    match configured {
+        Some(0) => None,
+        Some(s) => Some(s * 1000),
+        None => Some(if pressured { 5_000 } else { 15_000 }),
+    }
+}
+
+/// Drops spare send buffers that have sat idle past [`idle_ms`], keeping up to
+/// 64 MiB of the smallest warm buffer(s) so normal frame cadence never re-allocates.
+pub(super) fn let_go_idle(pressured: bool) {
+    let Some(limit) = idle_ms(pressured) else {
+        return;
+    };
+    let now = now_ms();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let keep = retain_spare(&spare.iter().map(|m| (m.size, m.given)).collect::<Vec<_>>(), now, limit);
+    let mut idx = 0usize;
+    spare.retain(|_| {
+        let stay = keep[idx];
+        idx += 1;
+        stay
+    });
+}
+
+fn retain_spare(items: &[(u64, u64)], now: u64, limit: u64) -> Vec<bool> {
+    const WARM_BYTES: u64 = 64 << 20;
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    // Prefer keeping recently used / smallest warm buffers up to 64 MiB.
+    order.sort_by_key(|&i| (items[i].0, std::cmp::Reverse(items[i].1)));
+    let mut warm = 0u64;
+    let mut keep = vec![false; items.len()];
+    for i in order {
+        let (size, given) = items[i];
+        if now.saturating_sub(given) < limit {
+            keep[i] = true;
+            warm = warm.saturating_add(size);
+        } else if warm + size <= WARM_BYTES {
+            keep[i] = true;
+            warm += size;
+        }
+    }
+    keep
+}
+
 /// The submission has run.
 pub(super) fn give_back(mut memory: Memory) {
     memory.given = now_ms();
@@ -374,5 +428,22 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retain_spare;
+
+    #[test]
+    fn old_excess_spare_send_buffers_are_dropped_while_64_mib_stays_warm() {
+        let items = [
+            (128 << 20, 1_000),  // 0: big & old -> drop
+            (32 << 20, 2_000),   // 1: old, fits warm 64 MiB -> keep
+            (32 << 20, 3_000),   // 2: old, fits warm 64 MiB -> keep
+            (64 << 20, 24_000),  // 3: fresh -> keep
+        ];
+        let keep = retain_spare(&items, 25_000, 15_000);
+        assert_eq!(keep, vec![false, true, true, true]);
     }
 }

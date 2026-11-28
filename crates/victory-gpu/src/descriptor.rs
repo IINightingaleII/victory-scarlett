@@ -870,7 +870,7 @@ struct Views {
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: Option<std::collections::HashMap<Shape, u32>>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -883,7 +883,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: None,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -980,7 +980,7 @@ impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
+        if let Some(&at) = self.shape_index.as_ref().and_then(|m| m.get(&shape)) {
             return Some(at);
         }
         if self.shapes.len() >= SHAPES {
@@ -988,7 +988,9 @@ impl Views {
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
+        self.shape_index
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(shape, at);
         Some(at)
     }
 
@@ -1053,7 +1055,10 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
+                    let known = views_read()
+                        .shape_index
+                        .as_ref()
+                        .and_then(|m| m.get(&shape).copied());
                     let shape = known.or_else(|| views_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
@@ -1107,7 +1112,10 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + views
+                .shape_index
+                .as_ref()
+                .map_or(0, |m| m.capacity() as u64 * (shape + 16)),
         constants,
         placed,
         views.shapes.len() as u64,
@@ -1344,6 +1352,55 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Clears uninitialized C++ struct padding and unused union/console tail words
+/// in a placed view description so stack garbage does not mint millions of duplicate
+/// entries in [`Views::shapes`]. Opt out with `VICTORY_PLACED_FILLER=1`.
+fn clean_placed_words(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) -> bool {
+    static KEEP_FILLER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEEP_FILLER.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    // Preserve synthetic non-D3D12 resource descriptors used by unit tests.
+    if !matches!(resource[0], 1..=4) {
+        return false;
+    }
+    let before = (*resource, *desc);
+    // D3D12_RESOURCE_DESC padding after Dimension and trailing console word.
+    resource[1] = 0;
+    resource[13] = 0;
+    // Console words after the 64-bit placed GPUVirtualAddress (desc[10..12]).
+    desc[12..16].fill(0);
+    if !unordered {
+        // 4-byte alignment padding between Shader4ComponentMapping (word 2)
+        // and the 8-byte aligned union Anonymous (word 4) in D3D12_SHADER_RESOURCE_VIEW_DESC.
+        desc[3] = 0;
+        match desc[1] {
+            1 | 3 | 10 => desc[9] = 0,          // BUFFER | TEXTURE1DARRAY | TEXTURECUBEARRAY
+            2 | 8 | 9 => desc[7..10].fill(0),   // TEXTURE1D | TEXTURE3D | TEXTURECUBE
+            4 => desc[8..10].fill(0),           // TEXTURE2D
+            6 => desc[4..10].fill(0),           // TEXTURE2DMS
+            7 | 11 => desc[6..10].fill(0),      // TEXTURE2DMSARRAY | RAYTRACING_ACCELERATION_STRUCTURE
+            _ => {}
+        }
+    } else {
+        // D3D12_UNORDERED_ACCESS_VIEW_DESC has no padding before Anonymous (word 2).
+        match desc[1] {
+            1 => desc[9] = 0,                   // BUFFER
+            2 => desc[3..10].fill(0),           // TEXTURE1D
+            3 => desc[5..10].fill(0),           // TEXTURE1DARRAY
+            4 => desc[4..10].fill(0),           // TEXTURE2D
+            5 | 8 => {                          // TEXTURE2DARRAY | TEXTURE3D (3 or 4 words)
+                let tail = if desc[1] == 8 { 5 } else { 6 };
+                desc[tail..10].fill(0);
+            }
+            6 => desc[2..10].fill(0),           // TEXTURE2DMS
+            7 => desc[4..10].fill(0),           // TEXTURE2DMSARRAY
+            _ => {}
+        }
+    }
+    before != (*resource, *desc)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1353,7 +1410,8 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        clean_placed_words(false, &mut resource, &mut desc);
         #[cfg(windows)]
         crate::loadmeter::placed_view(&resource, &desc);
         record(handle, View::Placed(false, resource, desc));
@@ -1366,7 +1424,8 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        clean_placed_words(true, &mut resource, &mut desc);
         #[cfg(windows)]
         crate::loadmeter::placed_view(&resource, &desc);
         record(handle, View::Placed(true, resource, desc));
@@ -1850,5 +1909,49 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_placed_words_preserves_all_d3d12_view_fields() {
+        use std::mem::offset_of;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        };
+        assert_eq!(size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(), 40);
+        assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 16);
+        assert_eq!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(), 40);
+        assert_eq!(offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 8);
+    }
+
+    #[test]
+    fn placed_views_with_stack_filler_share_one_shape() {
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let shapes_for = |dimension: u32, width: u64| {
+            VIEWS
+                .read()
+                .unwrap()
+                .shapes
+                .iter()
+                .filter(|(_, r, _)| r[0] == dimension && (u64::from(r[4]) | u64::from(r[5]) << 32) == width)
+                .count()
+        };
+        for i in 0..4096u32 {
+            let addr = 0xd_5000_0000u64 + u64::from(i) * 0x1000;
+            let tex_res = [3, 0x1111_0000 + i, 0, 0, 128, 0, 128, 0x1_0001, 28, 1, 0, 0, 0, 0x2222_0000 + i];
+            let tex_srv = [28, 4, 0x1688, 0x3333_0000 + i, 0, 1, 0, 0, 0x4444_0000 + i, 0x5555_0000 + i, addr as u32, (addr >> 32) as u32, 0x6666_0000 + i, i, i ^ 7, 1];
+            create_placed_srv(std::ptr::null(), &tex_res, &tex_srv, at);
+            let View::Placed(false, r, d) = view(at).expect("placed srv") else { panic!("expected placed srv") };
+            assert_eq!((r[1], r[13], d[3], d[8], d[9], d[12]), (0, 0, 0, 0, 0, 0));
+
+            let buf_res = [1, 0xaaaa_0000 + i, 0, 0, 4096, 0, 1, 0x1_0001, 0, 1, 0, 0, 1, 0xbbbb_0000 + i];
+            let buf_uav = [0, 1, 0, 0, 1024, 16, 0, 0, 0, 0xcccc_0000 + i, addr as u32, (addr >> 32) as u32, i, 2, 3, 4];
+            create_placed_uav(std::ptr::null(), &buf_res, &buf_uav, at);
+            let View::Placed(true, r, d) = view(at).expect("placed uav") else { panic!("expected placed uav") };
+            assert_eq!((r[1], r[13], d[9], d[12], d[15]), (0, 0, 0, 0, 0));
+        }
+        assert_eq!(shapes_for(3, 128), 1, "4096 placed 2D SRVs share 1 shape");
+        assert_eq!(shapes_for(1, 4096), 1, "4096 placed buffer UAVs share 1 shape");
     }
 }

@@ -3975,7 +3975,7 @@ mod soft {
 /// a page shown by no view but a whole-section one is on that free list and
 /// its bytes are dead. Such a page, still so [`pool_discard::delay`] after it was
 /// last unmapped and while free RAM is under `VICTORY_POOL_DISCARD_BELOW_MB`
-/// (4096; 0: always), is reset in the lasting view (`MEM_RESET`) and taken
+/// (6144; 0: always), is reset in the lasting view (`MEM_RESET`) and taken
 /// out of the working set (`VirtualUnlock`), under the views' lock, so no
 /// map of it can come between the check and the reset. Pages of sections
 /// without a whole view are never touched. `VICTORY_POOL_DISCARD_DELAY_S`:
@@ -4079,7 +4079,7 @@ mod pool_discard {
     fn below() -> u64 {
         static MB: OnceLock<u64> = OnceLock::new();
         let mb = *MB.get_or_init(|| {
-            let mb = std::env::var("VICTORY_POOL_DISCARD_BELOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096);
+            let mb = std::env::var("VICTORY_POOL_DISCARD_BELOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(6144);
             tracing::info!(mb, "VICTORY_POOL_DISCARD_BELOW_MB: pool pages are discarded only while free RAM is under this (0: always)");
             mb
         });

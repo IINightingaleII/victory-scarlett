@@ -1321,19 +1321,27 @@ pub(crate) fn log(frames: f64) {
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
     // recording thread did.
-    static CPU: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    static CPU: Mutex<Option<(u64, u64, std::time::Instant)>> = Mutex::new(None);
     let (user, kernel) = process_times();
-    let (user, kernel) = {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let (user, kernel, cpu_pct) = {
+        let now = std::time::Instant::now();
         let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
-        let spent = (user.saturating_sub(last.0), kernel.saturating_sub(last.1));
-        *last = (user, kernel);
-        (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
+        let (u0, k0, t0) = last.replace((user, kernel, now)).unwrap_or((user, kernel, now));
+        let spent = (user.saturating_sub(u0), kernel.saturating_sub(k0));
+        let wall_ms = now.saturating_duration_since(t0).as_secs_f64() * 1e3;
+        let pct = if wall_ms > 0.0 {
+            ((spent.0 + spent.1) as f64 / 1e3 / (wall_ms * cpus as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames, pct)
     };
     tracing::info!(
         "frame account per frame: after a present {:.1} ms until the first list call and {:.1} ms \
          until the first submission; {:.1} ms from the last submission to the present call; \
          lists reset in {:.1} ms; the process ran {user:.0} ms user + {kernel:.0} ms kernel on \
-         all threads; what shaders wrote: {:.1} ms finding {:.0} pieces that differ, {:.1} ms \
+         all threads ({cpu_pct:.0}% of {cpus} logical CPUs); what shaders wrote: {:.1} ms finding {:.0} pieces that differ, {:.1} ms \
          putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
          submissions run at the present with their waits not met; waits for memory values: \
          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms; {:.0} parts of held submissions \

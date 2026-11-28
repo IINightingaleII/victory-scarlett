@@ -450,6 +450,7 @@ fn run_sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    send::let_go_idle(crate::residency::pressured());
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();

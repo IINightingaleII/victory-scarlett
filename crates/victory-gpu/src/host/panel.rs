@@ -265,7 +265,23 @@ fn paint(lines: &[Line], frames: &[f32]) -> (Vec<u8>, u32) {
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 12;
+
+fn process_cpu_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own process and four valid out pointers.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let to_us = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10;
+    to_us(user).saturating_add(to_us(kernel))
+}
+
+fn logical_cpus() -> f64 {
+    static CPUS: OnceLock<f64> = OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from) as f64)
+}
 
 impl Counters {
     fn now() -> Counters {
@@ -284,6 +300,7 @@ impl Counters {
             crate::draw::dropped_now(),
             peek(C::RecordNs),
             crate::draw::drawn(),
+            process_cpu_us(),
         ])
     }
 
@@ -404,8 +421,20 @@ fn text(l: &Look) -> Vec<Line> {
     out.push((format!("FRAME {:.1} MS  LONGEST {:.0} MS", l.ms, l.worst), INK_WHITE));
     // The card's busy time from the card-clock counters the CPU already has.
     let idle = (c[1] / 1e3).min(l.ms);
-    out.push((format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1} MS", l.ms - idle, c[2] / 1e3), INK_WHITE));
-    out.push((format!("SUBMIT {:.1}  WAIT GPU {:.1}  RECORD {:.1} MS", c[0] / 1e3, c[3] / 1e3, c[9] / 1e6), INK_WHITE));
+    let gpu_busy = l.ms - idle;
+    let gpu_pct = (gpu_busy / l.ms.max(0.001) * 100.0).clamp(0.0, 100.0);
+    out.push((
+        format!("GPU {:>3.0}%  BUSY {:.1}  IDLE BEHIND {:.1} MS", gpu_pct, gpu_busy, c[2] / 1e3),
+        if gpu_pct >= 95.0 { INK_WARN } else { INK_WHITE },
+    ));
+    let cpus = logical_cpus();
+    let cpu_pct = ((c[11] / 1e3) / (l.ms.max(0.001) * cpus) * 100.0).clamp(0.0, 100.0);
+    let sub_pct = ((c[0] / 1e3) / l.ms.max(0.001) * 100.0).clamp(0.0, 100.0);
+    out.push((
+        format!("CPU {:>3.0}% ({:.0}T)  SUBMIT {:>3.0}% ({:.1} MS)", cpu_pct, cpus, sub_pct, c[0] / 1e3),
+        if cpu_pct >= 85.0 || sub_pct >= 80.0 { INK_WARN } else { INK_WHITE },
+    ));
+    out.push((format!("WAIT GPU {:.1}  RECORD {:.1}  COPY BACK {:.1} MS", c[3] / 1e3, c[9] / 1e6, c[5] / 1e3), INK_WHITE));
     out.push((
         format!("DRAWS {:.0}  DROPPED {:.1}/F (NO PIPELINE)", c[10], c[8]),
         if c[8] >= 1.0 { INK_WARN } else { INK_WHITE },
@@ -418,12 +447,19 @@ fn text(l: &Look) -> Vec<Line> {
     ));
     let (working, private) = crate::copystat::process_memory();
     let (sys_used, sys_all) = system_memory();
+    let free_gb = gb(sys_all.saturating_sub(sys_used));
     out.push((
-        format!("RAM COMMIT {:.1}  IN USE {:.1}  SYS {:.1}/{:.1} GB", gb(private), gb(working), gb(sys_used), gb(sys_all)),
-        INK_WHITE,
+        format!("RAM FREE {:.1}/{:.0}  USE {:.1}  COMMIT {:.1} GB", free_gb, gb(sys_all), gb(working), gb(private)),
+        if free_gb < 1.5 {
+            INK_BAD
+        } else if crate::residency::pressured() {
+            INK_WARN
+        } else {
+            INK_WHITE
+        },
     ));
     out.push((
-        format!("MB/F UP {:.1}  TEXTURES {:.1}  BACK {:.1}  COPY BACK {:.1} MS", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6, c[5] / 1e3),
+        format!("MB/F UP {:.1}  TEXTURES {:.1}  BACK {:.1}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
         INK_WHITE,
     ));
     let (cached, translated) = crate::shader_cache::counts();
@@ -910,6 +946,41 @@ mod tests {
         (a.0[1], b.0[1]) = (50, 20);
         let c = b.since(a, 10.0);
         assert_eq!((c[0], c[1]), (2.0, 2.0));
+    }
+
+    #[test]
+    fn cpu_gpu_ram_overlay_lines_fit_columns_and_glyphs() {
+        let lines = [
+            format!("GPU {:>3.0}%  BUSY {:.1}  IDLE BEHIND {:.1} MS", 100.0, 999.9, 999.9),
+            format!("CPU {:>3.0}% ({:.0}T)  SUBMIT {:>3.0}% ({:.1} MS)", 100.0, 32.0, 100.0, 999.9),
+            format!("WAIT GPU {:.1}  RECORD {:.1}  COPY BACK {:.1} MS", 999.9, 999.9, 999.9),
+            format!("RAM FREE {:.1}/{:.0}  USE {:.1}  COMMIT {:.1} GB", 12.3, 32.0, 12.3, 99.9),
+            format!("MB/F UP {:.1}  TEXTURES {:.1}  BACK {:.1}", 999.9, 999.9, 999.9),
+        ];
+        for line in &lines {
+            assert!(line.len() <= COLUMNS as usize, "too wide ({}): {line}", line.len());
+            for b in line.bytes() {
+                if b != b' ' {
+                    assert_ne!(glyph(b.to_ascii_uppercase()), glyph(b'#'), "missing glyph '{b}' in {line}");
+                }
+            }
+        }
+        if let Some(host) = crate::host::host() {
+            let look = Look {
+                c: [0.0; COUNTERS],
+                ms: 33.3,
+                low: 60.0,
+                worst: 100.0,
+                cost: 50.0,
+                picture: (1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM),
+                host,
+            };
+            let full = text(&look);
+            assert!(full.len() <= MAX_LINES as usize, "lines {} > {MAX_LINES}", full.len());
+            for (line, _) in &full {
+                assert!(line.len() <= COLUMNS as usize, "too wide ({}): {line}", line.len());
+            }
+        }
     }
 
     /// The box is blended over a picture on the card: outside it the picture
