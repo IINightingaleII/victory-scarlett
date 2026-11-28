@@ -419,18 +419,14 @@ unsafe fn free_title_virtual(address: *mut c_void, size: usize, kind: u32) -> BO
 
 /// Whether physical-page pool sections are created with `SEC_COMMIT` so the GPU
 /// side can open each section once and place zero-copy windows over contiguous
-/// runs (`VICTORY_POOL_INPLACE`: defaults on when `VICTORY_INPLACE >= 1`;
-/// `VICTORY_POOL_INPLACE=0` keeps `SEC_RESERVE`).
+/// runs (`VICTORY_POOL_INPLACE`: opt-in `=1`; default `0` keeps `SEC_RESERVE`).
+/// Opening a multi-gigabyte `SEC_COMMIT` page-pool section via
+/// `OpenExistingHeapFromFileMapping` pins touched pool pages in WDDM Shared GPU
+/// Memory and prevents `pool_discard` (`MEM_RESET`) from releasing physical RAM
+/// on 32 GB hosts, whereas `SEC_RESERVE` (default `0`) keeps `pool_discard`
+/// effective alongside `VICTORY_INPLACE=1` private zero-copy.
 fn pool_inplace_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        if let Some(v) = std::env::var_os("VICTORY_POOL_INPLACE") {
-            return v != "0";
-        }
-        std::env::var("VICTORY_INPLACE")
-            .ok()
-            .and_then(|v| v.trim().parse::<u8>().ok())
-            .is_some_and(|lvl| lvl >= 1)
-    });
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_POOL_INPLACE").is_some_and(|v| v == "1"));
     *ON
 }
 

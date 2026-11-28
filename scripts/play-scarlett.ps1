@@ -189,11 +189,13 @@ $set = [ordered]@{
     VICTORY_METER_THREAD = '1'; VICTORY_MEMORY_MAP = '0'
 
     # System RAM trims (low risk): faster staging reuse/packing, idle host lists let go, windows let go on unmap,
-    # and zero-copy unified memory windows over physical page-pool sections and private heaps.
+    # and zero-copy private heaps (VICTORY_INPLACE=1). VICTORY_POOL_INPLACE=0 keeps physical page-pool sections
+    # on SEC_RESERVE so WDDM does not pin the streaming pool and VICTORY_POOL_DISCARD=1 continues returning
+    # freed pages to Windows physical RAM.
     # (VICTORY_WINDOW_KB=1024 / VICTORY_WINDOW_TAILS=1 / VICTORY_SEND_SPARE_MB=128 cost frame rate: left out)
     VICTORY_LIST_POOL_IDLE_S = '10'; VICTORY_STAGING_REST_MS = '250'; VICTORY_STAGING_PACK = '1'
     VICTORY_WINDOW_UNMAP = '1'
-    VICTORY_INPLACE = '1'; VICTORY_POOL_INPLACE = '1'
+    VICTORY_INPLACE = '1'; VICTORY_POOL_INPLACE = '0'
 
     # Refresh contention: exact sub-range page refreshes, narrow write flushes, unchanged root arguments left out.
     # (VICTORY_GUARD_REST=15000 / VICTORY_BIND_SAME / VICTORY_LIST_BATCH cost frame rate: left out)

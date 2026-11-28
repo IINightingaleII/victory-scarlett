@@ -91,10 +91,10 @@ pub(crate) fn level() -> u8 {
 
 /// Whether contiguous runs of committed physical-page pool sections are opened
 /// zero-copy via `OpenExistingHeapFromFileMapping` (`VICTORY_POOL_INPLACE`,
-/// default on whenever `VICTORY_INPLACE >= 1`).
+/// default off; set `VICTORY_POOL_INPLACE=1` to opt in).
 pub(crate) fn pool_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_INPLACE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_INPLACE").is_some_and(|v| v == "1"))
 }
 
 /// Whether committed private memory ranges are opened zero-copy via
