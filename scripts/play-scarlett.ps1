@@ -191,9 +191,17 @@ if (-not $NoPrecompile -and $have -ne $stamp) {
 }
 if ($OnlyPrecompile) { exit 0 }
 
+if (-not $env:VICTORY_LOG_FILE) {
+    $logDir = Join-Path $root 'logs'
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $modeTag = if ($RayTracing) { "$Console-rt" } else { $Console }
+    $logFile = Join-Path $logDir ("run-{0}-{1}.log" -f $modeTag, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $env:VICTORY_LOG_FILE = $logFile
+}
 $consoleLabel = if ($Console -eq 'series-s') { 'Series S' } else { 'Series X' }
 Write-Host ("{0} mode, {1} build, ray tracing {2}, memory hooks {3}" -f $consoleLabel, $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }))
 Write-Host "Cache: $Cache"
 Write-Host "Saves: $Data"
+Write-Host "Log:   $($env:VICTORY_LOG_FILE)"
 & $Victory run $exe --console $Console --execute
 exit $LASTEXITCODE
