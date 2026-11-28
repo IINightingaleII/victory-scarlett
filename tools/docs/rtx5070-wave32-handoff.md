@@ -1,11 +1,11 @@
 # Session Handoff & Live Telemetry Ledger: 8 GB VRAM + Wave32 (RTX 5070 Laptop, 32 GB RAM)
 
-Updated: 2026-11-28 | Branch: `scarlett-fox` (changes pushed at `f3469af`, parent `bc264a4`)
+Updated: 2026-11-28 | Branch: `scarlett-fox` (building on `f3469af` + `9b14041`)
 
 ## 1. Target Hardware & Environment
 - **GPU:** NVIDIA GeForce RTX 5070 Laptop GPU (`8 GB` VRAM, DXGI local budget `7,123 MB`, shared budget `15,253 MB`, Wave32 `min=32 max=32`, driver `621.24`)
 - **System RAM:** `32,042 MB` (~32 GB)
-- **Launchers:** Shared `scripts/play-scarlett.ps1` invoked by `Play-Scarlett.cmd` (`--console series-x`) and `Play-Scarlett-SeriesS.cmd` (`--console series-s`), diagnostics build with precompiled warm shader cache (`25,689` shaders translated, `200` unsupported containers, zero validation errors).
+- **Launchers:** Shared `scripts/play-scarlett.ps1` invoked by `Play-Scarlett.cmd` (`--console series-x`) and `Play-Scarlett-SeriesS.cmd` (`--console series-s`), diagnostics build with precompiled warm shader cache (`25,689` shaders translated, `200` unsupported containers, zero validation errors) and `F11` / `Alt+Enter` borderless fullscreen toggle.
 
 ---
 
@@ -32,22 +32,21 @@ Updated: 2026-11-28 | Branch: `scarlett-fox` (changes pushed at `f3469af`, paren
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | ~5 min (coastal opening) | ~3,533 | `57.3–61.0 ms` (`16.4–17.4 FPS`) | — | — | — | `1.6–12.0 ms` (guards) | — | — | `3,540 MB` |
 | ~15 min (`905 s`, dense scene) | `4,369–7,231` | usual `109–113 ms`, median `112 ms` (~`9.0 FPS`) | `50.9–60.2 ms` | `44.7–50.4 ms` | `79.8–87.8 ms` | `0.0 ms` | `6,184–6,211 / 7,123 MB` | `5,004–5,315 MB` | `1,219–1,855 MB` |
-| ~28 min (`1,676 s`, frame `17,972`) | `5,699–7,215` | 5s median `117 ms` (`105–160 ms`), usual `123 ms` (~`8.1–9.5 FPS`) | `60.3 ms` (`54.0–98.5 ms`) | `60.7 ms` | `98.5 ms` | `0.1 ms` | `6,448–6,460 / 7,123 MB` | `5,856–6,026 MB` | `800–1,301 MB` (`95–96%` load) |
+| ~28 min (`1,676 s`, frame `17,972`, pre-`9b14041`) | `5,699–7,215` | 5s median `117 ms` (`105–160 ms`), usual `123 ms` (~`8.1–9.5 FPS`) | `60.3 ms` (`54.0–98.5 ms`) | `60.7 ms` | `98.5 ms` | `0.1 ms` | `6,448–6,460 / 7,123 MB` | `5,856–6,026 MB` | `800–1,301 MB` (`95–96%` load) |
+| Post-`9b14041` dense open-world (`085811` run) | `9,286–10,982` | 5s median `95–99 ms` (`83–217 ms`, `10.1–10.2 FPS`) | `60.2–61.9 ms` | — | `65.6–71.4 ms` | `0.0 ms` | — | — | — |
+| Post-`9b14041` session (`095916` run) | `5,434–7,990` | `83.9–124.0 ms` (`11.9 FPS` at `5,434`, `8.1 FPS` at `7,990`) | `60.7 ms` | `27.5–29.6 ms` | `62.4–92.7 ms` (`68.6 ms` avg tail) | `0.0–0.7 ms` | `5,723 MB` net (`7,154` alloc / `7,027 MB` cap) | — | `955 MB` (list delta `-1,159 MB`) |
 
-### Bottleneck Breakdown at 28 Minutes
-1. **CPU Submit Thread (`98.5 ms` `preparing` of `114.4 ms` at work):**
-   - Host memory refreshes: `35.7 ms` across `35` flushes (`11,037` ranges, `5,340` known no-op), copying `146.7 MB/frame` (`copies 42.2 ms`).
-   - Card copies & copy-back: `14.6 ms` (`272` hash passes over `1,057` pieces, `85` compare passes) + `23.4 ms` copy-back (`34.53 MB`).
-   - Write-watch & guards across threads: `9.6 ms` asking write watch + `34.4 ms` waiting for guards (`806` blocks read-only, `6,393` 4 KiB dirty pages).
-   - **Net effect:** The RTX 5070 itself executes the frame's title lists in `60.3 ms` and sits idle **`60.7 ms`** waiting behind `victory-submit`.
-2. **System RAM Tightening Over Long Sessions (`800–977 MB` free at 28 min):**
-   - `3,332–3,504 MB` held in `801–834` memory windows (`706` asked without length = `2,824 MB`).
-   - `1,131` host lists alive (`393` never reset since creation; `+1,141 MB` private growth while lists were made).
-   - `long frame 17972 (312 ms)` hit `24,045` page faults as free RAM touched `800 MB`, plus `127.9 ms` waiting on first-time PSO compilation (earlier ~13–15 min spikes waited `266.5–431.0 ms` on pipelines).
-3. **VRAM & Stability Health (`8 GB` card):**
-   - `0` guard faults, `0` failed pipelines, `0` OOM fallbacks after 28 minutes nonstop.
-   - `VICTORY_PAGE_POOL=1` holds `1,337 MB` across `21,405` pages where placed copies would have taken `13,434 MB` (**~12.1 GB VRAM saved**).
-   - Brief self-correcting warnings observed during streaming: 13 occurrences of `a texture picked by index changed after its upload` in the 20s window.
+### Post-`9b14041` Verified Gains & Remaining Bottlenecks
+1. **CPU Submit & GPU Idle Halved Behind `P2–P4`:**
+   - Even at `5,434–10,982` draws/frame, `submit thread: preparing` fell from `98.5 ms` to `62.4–71.4 ms` (`copies in card's memory` `14.6 -> 8.3–9.0 ms`, `texture refreshes` `22.6 -> 9.9 ms`, `refreshes` `35.7 -> 26.6 ms`).
+   - `card idle behind us` fell by more than half: `60.7 ms -> 27.5–29.6 ms`.
+   - `VICTORY_ALLOCATOR_RENEW=512` turned host-list private-byte growth negative (`-1,159 MB`, `host lists idle: 0`), and `VICTORY_HEAP_PACK=1` freed `4,400` copies (`137 MB`) from sparse heaps.
+2. **Next Wave Applied (`scarlett-fox` after `0abf001`):**
+   - `watch::ask_ahead` (`crates/victory-gpu/src/watch.rs`): checks `ranges.len() < 2 || journal().kept` before filtering, allocating, and unstable-sorting ~10,000 ranges when `VICTORY_ASK_ONCE=1` already holds the submission's asking.
+   - `VICTORY_SYNC_SIMD` (`crates/victory-gpu/src/descriptor/host.rs`, default ON unless `=0`): AVX2 32-byte load/compare/store fast path in `changed_records` for descriptor heap record scanning.
+   - `VICTORY_MAP_DEFER=1`, `VICTORY_REMAP_SAME=1`, `VICTORY_DSTORAGE_WORKERS=physical`, `VICTORY_KEEP_FREED=0` enabled in `scripts/play-scarlett.ps1`.
+   - `F11` / `Alt+Enter` borderless fullscreen toggle (`VICTORY_FULLSCREEN_KEY`, default ON unless `=0`) in `crates/victory-gpu/src/shell.rs`, `crates/victory-hle/src/modules/lifecycle.rs`, and `crates/victory-gpu/src/host.rs` to allow Windows Independent Flip without disturbing the default windowed start.
+   - Offline PSO cache warming via `victory.exe warm --used` against `known-pipelines.bin` (`3,744` drawn pipelines of `83,596` known warmed in `646 s`; `0` failed/`0` crashed, median `152.6 ms`, p90 `3,729 ms`, max `40,061 ms`, `6,069 s` CPU compiler work saved).
 
 ---
 

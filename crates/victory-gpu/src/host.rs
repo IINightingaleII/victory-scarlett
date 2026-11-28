@@ -11155,6 +11155,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::shell::maybe_toggle_fullscreen(hwnd.0 as usize, message, wparam.0, lparam.0) {
+        return LRESULT(0);
+    }
+    if message == WM_NCDESTROY {
+        crate::shell::window_destroyed(hwnd.0 as usize);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

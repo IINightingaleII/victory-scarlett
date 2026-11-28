@@ -7,18 +7,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{E_INVALIDARG, GENERIC_READ, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, GENERIC_READ, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject,
+    DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
-    PostMessageW, SM_CXICON, SM_CXSMICON, WM_SETICON,
+    CreateIconIndirect, DestroyIcon, GWL_EXSTYLE, GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, HICON, HWND_TOP, ICON_BIG, ICON_SMALL, ICONINFO, PostMessageW, SM_CXICON,
+    SM_CXSMICON, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPos, WM_KEYDOWN, WM_SETICON, WM_SYSKEYDOWN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface};
 
@@ -229,6 +232,105 @@ fn icons_on() -> bool {
 /// it ([`window_destroyed`]): a window does not own the icons it is given.
 static ICONS: Mutex<Vec<(usize, [usize; 2])>> = Mutex::new(Vec::new());
 
+/// Saved windowed style and rectangle for each window currently toggled
+/// into borderless fullscreen (`F11` / `Alt+Enter`).
+static FULLSCREEN: Mutex<Vec<(usize, isize, isize, RECT)>> = Mutex::new(Vec::new());
+
+fn fullscreen_key_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FULLSCREEN_KEY").is_none_or(|v| v != "0"))
+}
+
+fn is_fullscreen_shortcut(message: u32, wparam: usize, lparam: isize) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F11, VK_RETURN};
+    const REPEAT: isize = 1 << 30;
+    const ALT: isize = 1 << 29;
+    if lparam & REPEAT != 0 {
+        return false;
+    }
+    (message == WM_KEYDOWN && wparam == VK_F11 as usize)
+        || (message == WM_SYSKEYDOWN && wparam == VK_RETURN as usize && (lparam & ALT) != 0)
+}
+
+/// Toggles borderless monitor-sized fullscreen on `F11` or `Alt+Enter`
+/// (`VICTORY_FULLSCREEN_KEY`, default ON unless `0`), returning `true` when the
+/// keystroke was consumed. Restores the prior style and rectangle on the next
+/// press.
+pub fn maybe_toggle_fullscreen(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> bool {
+    if hwnd == 0 || !fullscreen_key_on() || !is_fullscreen_shortcut(message, wparam, lparam) {
+        return false;
+    }
+    let handle = HWND(hwnd as *mut _);
+    let mut saved = FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = saved.iter().position(|&(h, ..)| h == hwnd) {
+        let (_, style, ex_style, rect) = saved.remove(pos);
+        drop(saved);
+        // SAFETY: `handle` is our live window and `(style, ex_style, rect)` were captured from it.
+        unsafe {
+            SetWindowLongPtrW(handle, GWL_STYLE, style);
+            SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style);
+            let _ = SetWindowPos(
+                handle,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOZORDER,
+            );
+        }
+        tracing::info!(
+            width = rect.right - rect.left,
+            height = rect.bottom - rect.top,
+            "window restored from borderless fullscreen"
+        );
+        return true;
+    }
+
+    // SAFETY: `handle` receives its current styles, window rect, and nearest monitor bounds.
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(handle, &mut rect).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(handle, GWL_STYLE);
+        let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+        let ex_frame =
+            (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE).0
+                as isize;
+        let borderless = (style & !frame) | (WS_POPUP | WS_VISIBLE).0 as isize;
+        saved.push((hwnd, style, ex_style, rect));
+        drop(saved);
+        SetWindowLongPtrW(handle, GWL_STYLE, borderless);
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style & !ex_frame);
+        let m = info.rcMonitor;
+        let _ = SetWindowPos(
+            handle,
+            Some(HWND_TOP),
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top,
+            SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        );
+        tracing::info!(
+            width = m.right - m.left,
+            height = m.bottom - m.top,
+            "window switched to borderless fullscreen"
+        );
+    }
+    true
+}
+
 /// Gives `hwnd` the game's logos as its small and big icons, on a thread
 /// of its own: decoding them takes a few milliseconds and is nothing the
 /// window or presenting waits for. Whatever fails, the window keeps the
@@ -324,8 +426,12 @@ fn make_icons(hwnd: usize) -> Result<(), String> {
 }
 
 /// Window `hwnd` is being destroyed (`WM_NCDESTROY`): the icons
-/// [`set_icons`] gave it are freed.
+/// [`set_icons`] gave it are freed, and any saved fullscreen state is dropped.
 pub fn window_destroyed(hwnd: usize) {
+    FULLSCREEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(h, ..)| h != hwnd);
     let gone: Vec<[usize; 2]> = {
         let mut icons = ICONS.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, kept) = std::mem::take(&mut *icons)
@@ -638,5 +744,27 @@ mod tests {
                 CoUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn fullscreen_shortcut_matches_f11_and_alt_enter_non_repeats_only() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F11, VK_RETURN};
+        assert!(is_fullscreen_shortcut(WM_KEYDOWN, VK_F11 as usize, 0));
+        assert!(!is_fullscreen_shortcut(
+            WM_KEYDOWN,
+            VK_F11 as usize,
+            1 << 30
+        ));
+        assert!(is_fullscreen_shortcut(
+            WM_SYSKEYDOWN,
+            VK_RETURN as usize,
+            1 << 29
+        ));
+        assert!(!is_fullscreen_shortcut(WM_KEYDOWN, VK_RETURN as usize, 0));
+        assert!(!is_fullscreen_shortcut(
+            WM_SYSKEYDOWN,
+            VK_RETURN as usize,
+            (1 << 29) | (1 << 30)
+        ));
     }
 }

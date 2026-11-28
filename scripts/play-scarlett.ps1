@@ -142,6 +142,10 @@ $set = [ordered]@{
     VICTORY_ALLOCATOR_RENEW = '512'; VICTORY_HEAP_PACK = '1'
     VICTORY_SEND_BY_RANGE = '1'; VICTORY_COPY_NO_READBACK = '1'; VICTORY_LOCK_SPLIT = '1'
     VICTORY_PIPELINE_BOOK = '1'
+
+    # Remap & worker trims (F11 / Alt+Enter toggles borderless fullscreen for Independent Flip)
+    VICTORY_MAP_DEFER = '1'; VICTORY_REMAP_SAME = '1'
+    VICTORY_DSTORAGE_WORKERS = 'physical'; VICTORY_KEEP_FREED = '0'
 }
 if ($Hooks -and -not $NoHooks) {
     # The memory hooks

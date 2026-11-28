@@ -5089,11 +5089,44 @@ impl Copied<'_> {
     }
 }
 
+/// Uses AVX2 32-byte loads/compares when scanning 32-byte descriptor records
+/// (`VICTORY_SYNC_SIMD`, default ON unless `0`).
+fn sync_simd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::env::var_os("VICTORY_SYNC_SIMD").is_none_or(|v| v != "0")
+                && std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
 /// The records (`step` bytes each, the first is slot `first`) that differ
 /// between `last` and `records` (of one length) go into `out` and `last`.
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && last.len() == records.len() && last.len().is_multiple_of(32) && sync_simd() {
+        // SAFETY: `sync_simd()` verified AVX2 and both slices share a 32-byte-multiple length.
+        unsafe { changed_records_32_avx2(last, records, first, out) };
+        return;
+    }
+    changed_records_scalar(last, records, step, first, out);
+}
+
+fn changed_records_scalar(
+    last: &mut [u8],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    out: &mut Vec<u32>,
+) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -5109,9 +5142,80 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_if_changed_32_avx2(dst: *mut u8, src: *const u8) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_storeu_si256,
+    };
+    // SAFETY: caller guarantees `dst` and `src` point to 32 readable bytes (`dst` writable).
+    unsafe {
+        let dst_vec = dst.cast::<__m256i>();
+        let a = _mm256_loadu_si256(dst_vec);
+        let b = _mm256_loadu_si256(src.cast());
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) != -1 {
+            _mm256_storeu_si256(dst_vec, b);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_32_avx2(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256,
+        _mm256_xor_si256,
+    };
+
+    const STEP: usize = 32;
+    const AT_A_TIME: usize = 16;
+
+    let count = last.len() / STEP;
+    let mut slot = 0usize;
+    let last_ptr = last.as_mut_ptr();
+    let rec_ptr = records.as_ptr();
+
+    while slot + AT_A_TIME <= count {
+        let base = slot * STEP;
+        // SAFETY: `slot + AT_A_TIME <= count` guarantees `base + 512 <= last.len() == records.len()`.
+        unsafe {
+            let mut diff = _mm256_setzero_si256();
+            for n in 0..AT_A_TIME {
+                let off = base + n * STEP;
+                let a = _mm256_loadu_si256(last_ptr.add(off).cast());
+                let b = _mm256_loadu_si256(rec_ptr.add(off).cast());
+                diff = _mm256_or_si256(diff, _mm256_xor_si256(a, b));
+            }
+            if _mm256_testz_si256(diff, diff) == 0 {
+                for n in 0..AT_A_TIME {
+                    let off = base + n * STEP;
+                    if copy_if_changed_32_avx2(last_ptr.add(off), rec_ptr.add(off)) {
+                        out.push(first + (slot + n) as u32);
+                    }
+                }
+            }
+        }
+        slot += AT_A_TIME;
+    }
+
+    while slot < count {
+        let off = slot * STEP;
+        // SAFETY: `slot < count` guarantees `off + 32 <= last.len() == records.len()`.
+        unsafe {
+            if copy_if_changed_32_avx2(last_ptr.add(off), rec_ptr.add(off)) {
+                out.push(first + slot as u32);
+            }
+        }
+        slot += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records, changed_records_scalar};
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
@@ -5137,6 +5241,40 @@ mod changed_records_tests {
             out.clear();
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_changed_records_matches_scalar_for_all_32b_boundaries() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for count in [0usize, 1, 5, 16, 17, 31, 32, 64, 513] {
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ count as u64;
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            };
+            let base: Vec<u8> = (0..count * 32).map(|_| next()).collect();
+            let mut now = base.clone();
+            for slot in 0..count {
+                match slot % 7 {
+                    0 if count > 1 => now[slot * 32] ^= 0x01,
+                    3 => now[slot * 32 + 15] ^= 0x80,
+                    6 => now[slot * 32 + 31] ^= 0xFF,
+                    _ => {}
+                }
+            }
+            let mut last_scalar = base.clone();
+            let mut last_avx2 = base;
+            let mut out_scalar = Vec::new();
+            let mut out_avx2 = Vec::new();
+            changed_records_scalar(&mut last_scalar, &now, 32, 42, &mut out_scalar);
+            // SAFETY: AVX2 availability verified above and lengths are multiples of 32.
+            unsafe { super::changed_records_32_avx2(&mut last_avx2, &now, 42, &mut out_avx2) };
+            assert_eq!(out_avx2, out_scalar, "count={count}");
+            assert_eq!(last_avx2, last_scalar, "count={count}");
         }
     }
 }
