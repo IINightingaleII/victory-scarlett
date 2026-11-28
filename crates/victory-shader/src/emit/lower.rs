@@ -49,7 +49,7 @@ thread_local! {
     pub(crate) static TEST_HALF_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// (D1) `VICTORY_NAN_GUARD_STORES` (default 0): the NaN guard also on typed image and buffer
+/// (D1) `VICTORY_NAN_GUARD_STORES` (on unless `0`): the NaN guard also on typed image and buffer
 /// stores, not only on float colour exports ([`Lower::nan_guard_store`]). Only a value a
 /// float operation of the program made is guarded, and then every NaN (the host's own NaN,
 /// 0x7FFFFFFF on NVIDIA, is no quiet 0x7FC00000). Bits the program loaded or made with
@@ -63,7 +63,7 @@ fn nan_guard_stores() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD_STORES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD_STORES").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -8006,7 +8006,7 @@ impl<'a> Lower<'a> {
         self.as_float(r)
     }
 
-    /// (D1, `VICTORY_NAN_GUARD_STORES=1` only) `f`, a float a typed image or buffer store
+    /// (D1, `VICTORY_NAN_GUARD_STORES` on unless `0`) `f`, a float a typed image or buffer store
     /// writes, through [`Self::nan_guard`] if a float operation of the program made it
     /// (`float_made`); with `integer` (a typed buffer view's view-kind bit, at run time) set,
     /// as it is: such views and stores of loaded or integer bits keep their bits.
@@ -11691,7 +11691,7 @@ impl<'a> Lower<'a> {
             for (&v, &float) in vals.iter().zip(&origin) {
                 self.nan_meter(v, guard, if float { 0 } else { 1 });
             }
-            // (`VICTORY_NAN_GUARD_STORES=1` only) Float-made values; the view's format is
+            // (`VICTORY_NAN_GUARD_STORES` on unless `0`) Float-made values; the view's format is
             // not known here, so loaded and integer bits keep theirs.
             let vals: Vec<V> =
                 vals.into_iter().zip(float_made).map(|(v, m)| self.nan_guard_store(v, m, None)).collect();
@@ -12651,7 +12651,7 @@ impl<'a> Lower<'a> {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
-            // (`VICTORY_NAN_GUARD_STORES=1`) Which channels a float operation made (d16
+            // (`VICTORY_NAN_GUARD_STORES` on unless `0`) Which channels a float operation made (d16
             // and halves data: none, their bits are 16-bit values).
             let mut float_made = vec![false; count as usize];
             if !d16
@@ -12717,7 +12717,7 @@ impl<'a> Lower<'a> {
                 let component = if halves { 0x405 } else { 0x409 };
                 args.push(self.handle(site, src, false, (10 | u, component))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                // (`VICTORY_NAN_GUARD_STORES=1`) A view of an integer format keeps the bits.
+                // (`VICTORY_NAN_GUARD_STORES` on unless `0`) A view of an integer format keeps the bits.
                 let integer = if !halves && float_made.iter().any(|&m| m) && nan_guard_on() {
                     self.integer_view(src)?.map(|(int, _)| int)
                 } else {

@@ -2611,12 +2611,13 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
     }
 }
 
-/// (D1, `VICTORY_NAN_GUARD_STORES=1`) The store guard scrubs only what a float operation of
-/// the program made, and never through a typed buffer view of an integer format: a loaded
-/// packed colour 0xFF800000 (-inf as a float) and NaN bits keep their bits; a float-made
-/// NaN (0x7FFFFFFF as NVIDIA makes it, not only the quiet 0x7FC00000) becomes 0 and an
-/// infinity -65504 through a float view, and stays as it is through an integer view
-/// (view-kind word). With the switch off nothing changes.
+/// (D1, `VICTORY_NAN_GUARD_STORES` on unless `0`) The store guard scrubs only what a float
+/// operation of the program made, and never through a typed buffer view of an integer format:
+/// a loaded packed colour 0xFF800000 (-inf as a float) and NaN bits keep their bits; a
+/// float-made NaN (0x7FFFFFFF as NVIDIA makes it, not only the quiet 0x7FC00000) becomes 0
+/// and an infinity -65504 through a float view, and stays as it is through an integer view
+/// (view-kind word). With the switch off (`=0`, or the test override) nothing changes. The
+/// unset default matches the switch-on path.
 #[test]
 fn nan_store_guard_spares_loaded_bits_and_integer_views() {
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -2667,8 +2668,10 @@ fn nan_store_guard_spares_loaded_bits_and_integer_views() {
     let same = |got: &[u32], want: &[u32]| {
         got.iter().zip(want).all(|(&g, &w)| if is_nan(w) { is_nan(g) } else { g == w })
     };
-    for on in [false, true] {
-        super::lower::TEST_NAN_GUARD_STORES.set(Some(on));
+    // None: the unset default, which must match the switch-on path.
+    for case in [Some(false), Some(true), None] {
+        let on = case.unwrap_or(true);
+        super::lower::TEST_NAN_GUARD_STORES.set(case);
         let shader = build_table_typed_cs(&body, used.clone());
         assert_eq!(
             shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),

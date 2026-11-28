@@ -116,7 +116,8 @@ Always on:
   screens), a window caption with fps, ms and draws, `VICTORY_FRAME_LOG` (per-frame breakdown by thread, long frames
   listed with their cause), `VICTORY_HANG_WATCH_S`, `VICTORY_PRESENT_SKIP` for runs with the display off.
 - Picture: 16-bit float values moved through unsigned-integer views (`VICTORY_HALF_VIEWS`, `VICTORY_D16_BITS`; fixes
-  frozen facial animation and a blurred disc in cutscenes), a NaN guard on colour exports (`VICTORY_NAN_GUARD`),
+  frozen facial animation and a blurred disc in cutscenes), a NaN guard on colour exports (`VICTORY_NAN_GUARD`)
+  and on typed compute stores (`VICTORY_NAN_GUARD_STORES`, on unless `0`),
   early depth, pipelines made for the render-target formats actually bound (`VICTORY_TARGET_VARIANTS`), an alias copy
   after an upload earlier in the same list, views keep the title's minimum LOD. 26 compute programs the base refused
   now translate (hair shadow masks, water volumetrics, particle emits, decals).
@@ -221,7 +222,8 @@ own mapping calls, lingering purple patches, meshes stretching for a moment, the
 - Purple patches can linger for a few seconds in some scenes; magenta or blue streaks, shiny skin or a dark band
   across the eyes appear on characters in some runs. Candidates and evidence: `tools/docs/shading-gaps-audit.md`
   (a material-class depth plane was read before it was current, once a frame: fixed by `VICTORY_PLANE_NOW=1`,
-  set by the launcher; two compute passes make NaNs: ambient occlusion and a far-depth downsample, being traced).
+  set by the launcher; two compute passes make NaNs: ambient occlusion and a far-depth downsample;
+  their stores are guarded by default with `VICTORY_NAN_GUARD_STORES`).
 - Freezes at scene loads are much rarer with `VICTORY_SOFT_VIEWS=copies` (in the launcher), not gone: the
   title's own direct mapping calls still map every page, and all of it gets slower when free RAM falls under
   about 3 GB (the title and the layer commit 31-34 GB). Close other programs before playing on a 32 GB PC.

@@ -20,7 +20,7 @@ and diff the DXIL hashes per program.
 |---|---|---|---|---|---|
 | `VICTORY_HALF_VIEWS` (halves.rs, `HostShader::half_views`, uint handles 0x405) | ours (fxceless #927) | lacking. Its d16 view-kind bits cover UINT/SINT views at table places and heap-picked views; they miss FLOAT views carrying integer bits and are undefined behaviour in D3D12 | ported. Halves places use ours; all other d16 accesses use cool_fox's view kinds. Host half: `patches\foxB-needs-gpu.patch` (C) | 1 | yes: programs with a d16 or halves-only format access at a fixed table place (face network, head, skinning). N unknown; counter `HALVES_PLACES` |
 | `VICTORY_NAN_GUARD` (colour exports, strict) | ours (Neptune 25fbf69) | lacking | ported | 1 | yes: every pixel program with a float colour target (most pixel programs) |
-| `VICTORY_NAN_GUARD_STORES` | D1 | – | ported | 0 | no |
+| `VICTORY_NAN_GUARD_STORES` | D1 | – | ported | on unless `0` | yes: typed image and buffer stores of float-made values (integer and loaded bits spared) |
 | `VICTORY_D16_BITS` | D1 | lacking. cool_fox converts d16 image loads and gathers as floats | ported: d16 image load/gather, and buffer d16 loads with no view-kind word (descriptor chosen by control flow) | 1 | yes: programs with d16 image loads or gathers. N unknown; counter `D16_BITS_ACCESSES` |
 | `VICTORY_D16_VIEW_KINDS` | D1 = cool_fox f4b48ad | present (always on) | switch added on cool_fox's path | 1 | no |
 | `VICTORY_HELPER_OWN` | ours | present (same switch, `first_lane`) | kept as cool_fox's | 1 | no |
@@ -123,8 +123,8 @@ one mode per register (soldsawn 26600c6). In portB it is `VICTORY_ONE_MODE_PER_R
   cache) is fed bad values (NaN, negative or huge) or a missing input and carries them for some frames. Purple = red and
   blue survive, green does not. The layer has no magenta stand-in of its own (grep: none), so it is data, not a marker.
 - Known missing pieces to fix first, then look again: ~820 draws/frame dropped (pipeline methods 0x1c8 / 0x218), one
-  compute dispatch without a host pipeline, ray-tracing structures unbuilt, compute stores are not NaN-guarded
-  (VICTORY_NAN_GUARD_STORES=0). Trace from what the game asks for (rendering-pipeline study), not by switch trials.
+  compute dispatch without a host pipeline, ray-tracing structures unbuilt, compute stores were not NaN-guarded
+  then (`VICTORY_NAN_GUARD_STORES` is now on unless `0`). Trace from what the game asks for (rendering-pipeline study), not by switch trials.
 - User, 2026-11-26: "the purple artifacts may be due to missing lighting". Fits: on the old tree, areas lit through the
   unbuilt ray-tracing structures were BLACK; on this base the same gap may come out purple (different fallback/NaN
   path). First thing to check when this is picked up: which lighting passes get no or empty input (ray-tracing
