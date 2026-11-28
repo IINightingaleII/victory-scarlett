@@ -2,6 +2,8 @@
 
 Updated: 2026-11-28 | Branch: `scarlett-fox` (building on `f3469af` + `9b14041`)
 
+A/B in progress (Series S launcher only, local, not pushed): `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768` (code default is a flat 3,072 MB) to test whether a smaller render-target VRAM reserve reduces interior texture pop-in.
+
 ## 1. Target Hardware & Environment
 - **GPU:** NVIDIA GeForce RTX 5070 Laptop GPU (`8 GB` VRAM, DXGI local budget `7,123 MB`, shared budget `15,253 MB`, Wave32 `min=32 max=32`, driver `621.24`)
 - **System RAM:** `32,042 MB` (~32 GB)

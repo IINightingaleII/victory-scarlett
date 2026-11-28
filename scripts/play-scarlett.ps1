@@ -187,6 +187,12 @@ if ($DLSS -and $DLSS -ne 'off') {
 if ($AutoStart) {
     $set.VICTORY_AUTO_INPUT = 'd>=15,rep(A,1,d<10),w3,d>=20,w1,rep(A,1,d>=35),w1.5,Down,w7,Down,w0.6,A,w1.5,A,w0.7,Down,w0.5,A,w0.7,Down,w0.5,A'
 }
+if ($Console -eq 'series-s') {
+    # A/B in progress: reserve 768 MB (not the code's flat 3,072 MB default) for
+    # render targets so more of the 8 GB card stays available for streamed textures.
+    # Override with -More @{ VICTORY_CARD_ROOM_FOR_TARGETS_MB = '3072' }.
+    $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768'
+}
 foreach ($k in $More.Keys) { $set[$k] = [string]$More[$k] }
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 
