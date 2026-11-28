@@ -11,11 +11,12 @@
 #              and is slow; faces can be missing in that first run and are right from the second.
 # -Data        saves (default: %LOCALAPPDATA%\victory-scarlett\data)
 # -RayTracing  the title's own ray tracing (VICTORY_BVH_BUILDER=1): better light, much slower. Off by default.
-# -DLSS        dlaa | quality | balanced | performance | ultraperformance: NVIDIA DLSS Super Resolution in place of
+# -NoRayTracing  force ray tracing off, even if the F1 menu saved it on (also: -RayTracing:`$false).
+# -DLSS        dlaa | quality | balanced | performance | ultraperformance | off: NVIDIA DLSS Super Resolution in place of
 #              the game's own FSR upscaling (Series S only for now; works with and without -RayTracing). Off by
-#              default. Needs NVIDIA's files once: run Get-NVIDIA-DLSS.cmd. The game keeps its own render size, so
-#              the DLSS mode used follows it (the overlay, Insert, shows both). Without the files, or on a card or
-#              driver without DLSS, the game's own FSR upscales and the log says why.
+#              default. A mode saved in the F1 menu is applied without this flag; this flag wins over the file.
+#              Needs NVIDIA's files once: run Get-NVIDIA-DLSS.cmd in this folder. Without the files, or on a card
+#              or driver without DLSS, the game's own FSR upscales and the log says why.
 # -AutoStart   presses through the start screens by itself, for a fresh start with no save
 # -NoProbeRays the base's picture with ray tracing off: bushes, trees and palms glow violet. By default the
 #              title's light probes are activated and every ray misses, as with an empty ray-tracing
@@ -30,10 +31,11 @@
 # Settings saved by the in-game menu (F1) live in %LOCALAPPDATA%\victory\victory-settings.txt (or the file named by
 # $env:VICTORY_SETTINGS_FILE when this script starts), as KEY=value lines. At every start: this script's defaults,
 # then that file, then -More (last word). A line with an empty value removes that key. VICTORY_GAME_DIR,
-# VICTORY_CACHE_DIR and VICTORY_DATA_DIR are never taken from the file. VICTORY_CONSOLE and VICTORY_RAY_TRACING
-# become this script's -Console and -RayTracing (before the Series S 768 reserve and the ray-tracing block),
-# unless those flags are given on the command line (they then win). Junk or empty values are ignored.
-# Delete the file to go back to the defaults.
+# VICTORY_CACHE_DIR and VICTORY_DATA_DIR are never taken from the file. The F1 menu's CONSOLE, RAY TRACING,
+# DLSS MODE and SERIES S RENDER SIZE rows (`VICTORY_CONSOLE`, `VICTORY_RAY_TRACING`, `VICTORY_DLSS_MODE`,
+# `VICTORY_DLSS_SIZE`) are applied here (CONSOLE and RAY TRACING before the Series S 768 reserve and the
+# ray-tracing block). Command-line flags win over the file (`-Console`, `-RayTracing` / `-NoRayTracing` /
+# `-RayTracing:`$false, `-DLSS`). Junk or empty values are ignored. Delete the file to go back to the defaults.
 #
 # Before the game starts, the game's shaders are translated ahead (victory.exe shaders <shaders.rpf>) whenever
 # that is needed: on the first start, after a new build of victory.exe, and after a change of a setting that
@@ -50,6 +52,7 @@ param(
     [string]$Cache = '',
     [string]$Data = '',
     [switch]$RayTracing,
+    [switch]$NoRayTracing,
     [ValidateSet('', 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$DLSS = '',
     [switch]$AutoStart,
     [switch]$NoProbeRays,
@@ -87,9 +90,9 @@ $settingsOverride = $env:VICTORY_SETTINGS_FILE
 # Settings left in this window by an earlier start go: only what is below counts.
 Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 
-# The menu's CONSOLE and RAY TRACING rows (F1) are this script's own switches: what it saved there is -Console
-# and -RayTracing for this start, so they are read here, before the Series S 768 reserve and the ray-tracing
-# block. A -Console / -RayTracing given on the command line wins over the file. Junk or empty values are ignored.
+# The F1 menu's CONSOLE, RAY TRACING and DLSS MODE rows are this script's own switches, so they are read here
+# (CONSOLE and RAY TRACING before the Series S 768 reserve and the ray-tracing block). A flag on the command
+# line wins over the file. Junk or empty values are ignored.
 $settingsFile = if ($settingsOverride) { $settingsOverride } else { Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt' }
 $fromFile = [ordered]@{}
 if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
@@ -98,14 +101,34 @@ if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
     }
 }
 $consoleFrom = if ($PSBoundParameters.ContainsKey('Console')) { 'command line' } else { 'default' }
-$rayFrom = if ($PSBoundParameters.ContainsKey('RayTracing')) { 'command line' } else { 'default' }
 if ($fromFile.Contains('VICTORY_CONSOLE') -and -not $PSBoundParameters.ContainsKey('Console')) {
     $v = $fromFile['VICTORY_CONSOLE']
     if ($v -in 'series-s', 'series-x') { $Console = $v; $consoleFrom = 'file' }
 }
-if ($fromFile.Contains('VICTORY_RAY_TRACING') -and -not $PSBoundParameters.ContainsKey('RayTracing')) {
+$rayFrom = 'default'
+if ($NoRayTracing) {
+    if ($PSBoundParameters.ContainsKey('RayTracing') -and $RayTracing) {
+        Write-Warning 'Both -RayTracing and -NoRayTracing were given: -NoRayTracing wins.'
+    }
+    $RayTracing = [switch]$false
+    $rayFrom = 'command line'
+} elseif ($PSBoundParameters.ContainsKey('RayTracing')) {
+    $rayFrom = 'command line'
+} elseif ($fromFile.Contains('VICTORY_RAY_TRACING')) {
     $v = $fromFile['VICTORY_RAY_TRACING']
     if ($v -in '0', '1') { $RayTracing = [switch]($v -eq '1'); $rayFrom = 'file' }
+}
+$dlssModes = @('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')
+$dlssFrom = if ($PSBoundParameters.ContainsKey('DLSS')) { 'command line' } else { 'default' }
+if ($fromFile.Contains('VICTORY_DLSS_MODE') -and -not $PSBoundParameters.ContainsKey('DLSS')) {
+    $v = $fromFile['VICTORY_DLSS_MODE']
+    if ($v -in $dlssModes) { $DLSS = $v; $dlssFrom = 'file' }
+}
+$dlssSizeFrom = 'default'
+$dlssSize = 'game'
+if ($fromFile.Contains('VICTORY_DLSS_SIZE') -and $fromFile['VICTORY_DLSS_SIZE'] -in 'game', 'dlss') {
+    $dlssSize = $fromFile['VICTORY_DLSS_SIZE']
+    $dlssSizeFrom = 'file'
 }
 
 $set = [ordered]@{
@@ -227,28 +250,40 @@ if ($Console -eq 'series-s') {
     $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768'
 }
 # What the in-game menu saved (crates\victory-gpu\src\settings.rs): over the defaults above, under -More.
-# (The file was already read, above, so CONSOLE and RAY TRACING could drive this script's own switches.)
+# (CONSOLE, RAY TRACING, DLSS MODE and SERIES S RENDER SIZE were already applied, above, so a flag can still win.)
 foreach ($k in $fromFile.Keys) {
-    if ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_SETTINGS_FILE', 'VICTORY_CONSOLE', 'VICTORY_RAY_TRACING') { continue }
+    if ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_SETTINGS_FILE', 'VICTORY_CONSOLE', 'VICTORY_RAY_TRACING', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE') { continue }
     if ($fromFile[$k] -eq '') { $set.Remove($k) } else { $set[$k] = $fromFile[$k] }
 }
 $set.VICTORY_SETTINGS_FILE = $settingsFile
+if ($dlssSizeFrom -eq 'file') { $set.VICTORY_DLSS_SIZE = $dlssSize }
 foreach ($k in $More.Keys) { $set[$k] = [string]$More[$k] }
-# The resolved console and ray tracing, not the file's raw values (a command-line flag may have won).
+# The resolved console, ray tracing and DLSS mode, not the file's raw values (a command-line flag may have won).
 $set.VICTORY_CONSOLE = $Console
 $set.VICTORY_RAY_TRACING = if ($RayTracing) { '1' } else { '0' }
+if ($DLSS) { $set.VICTORY_DLSS_MODE = $DLSS } else { $set.Remove('VICTORY_DLSS_MODE') }
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 if ($DryRun) {
     Write-Host "Settings file: $settingsFile ($(if (Test-Path -LiteralPath $settingsFile -PathType Leaf) { "$($fromFile.Count) keys" } else { 'not there' }))"
     Write-Host ("  console = {0}   [from {1}]" -f $Console, $consoleFrom)
     Write-Host ("  ray tracing = {0}   [from {1}]" -f $(if ($RayTracing) { 'on' } else { 'off' }), $rayFrom)
+    Write-Host ("  DLSS mode = {0}   [from {1}]" -f $(if ($DLSS) { $DLSS } else { 'off' }), $dlssFrom)
+    $sizeShown = if ($set.Contains('VICTORY_DLSS_SIZE')) { $set['VICTORY_DLSS_SIZE'] } else { 'game' }
+    $sizeFromShown = if ($More.Contains('VICTORY_DLSS_SIZE')) { '-More' } else { $dlssSizeFrom }
+    Write-Host ("  Series S render size = {0}   [from {1}]" -f $sizeShown, $sizeFromShown)
     foreach ($k in $fromFile.Keys) {
-        $wins = if ($k -in 'VICTORY_CONSOLE', 'VICTORY_RAY_TRACING') {
-            if ($k -eq 'VICTORY_CONSOLE') { $consoleFrom } else { $rayFrom }
-        } elseif ($More.Contains($k)) { '-More' } elseif ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR') { 'ignored (launcher key)' } elseif ($fromFile[$k] -eq '') { 'file (unset)' } else { 'file' }
+        $wins = switch ($k) {
+            'VICTORY_CONSOLE' { $consoleFrom }
+            'VICTORY_RAY_TRACING' { $rayFrom }
+            'VICTORY_DLSS_MODE' { $dlssFrom }
+            'VICTORY_DLSS_SIZE' { $sizeFromShown }
+            default {
+                if ($More.Contains($k)) { '-More' } elseif ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR') { 'ignored (launcher key)' } elseif ($fromFile[$k] -eq '') { 'file (unset)' } else { 'file' }
+            }
+        }
         Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
     }
-    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT') {
+    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE') {
         Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
     }
     exit 0

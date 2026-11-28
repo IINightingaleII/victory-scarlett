@@ -4,10 +4,10 @@ rem Needs NVIDIA's DLSS files once: run Get-NVIDIA-DLSS.cmd first. Without them 
 rem Another DLSS mode: scripts\play-scarlett.ps1 -Console series-s -DLSS dlaa (or balanced, performance, ...).
 rem Drag your dump's folder onto this file the first time; it is remembered in game-folder.txt.
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0..\.."
 if "%~1"=="" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\play-scarlett.ps1" -Console series-s -DLSS quality
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\play-scarlett.ps1" -Console series-s -DLSS quality
 ) else (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\play-scarlett.ps1" -Console series-s -DLSS quality -Game "%~1" %2 %3 %4 %5 %6 %7 %8 %9
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\play-scarlett.ps1" -Console series-s -DLSS quality -Game "%~1" %2 %3 %4 %5 %6 %7 %8 %9
 )
 if errorlevel 1 pause

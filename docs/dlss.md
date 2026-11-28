@@ -10,11 +10,11 @@ chain proxy and no image patch.
 1. Once: run `Get-NVIDIA-DLSS.cmd`. It downloads `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and
    `nvngx_dlss.dll`, plus their licences, from NVIDIA's own Streamline release (v2.14.16) into `nvidia-sdk\`.
    That folder is git-ignored, and NVIDIA's files are never committed.
-2. Start the game with one of these:
-   - `Play-Scarlett-SeriesS-DLSS.cmd` (ray tracing off) or `Play-Scarlett-SeriesS-RT-DLSS.cmd` (ray tracing
-     on). Both use DLSS quality.
-   - `scripts\play-scarlett.ps1 -Console series-s -DLSS quality` (add `-RayTracing` for ray tracing on). The
-     modes are `dlaa`, `quality`, `balanced`, `performance` and `ultraperformance`.
+2. Start the game with **`Play-Scarlett.cmd`** and, in the F1 menu, set DLSS MODE to quality (or dlaa,
+   balanced, performance, ultraperformance). That is saved and applied at the next start; you do not need
+   `-DLSS` on the command line. Or, from PowerShell: `.\scripts\play-scarlett.ps1 -DLSS quality`
+   (add `-RayTracing` for ray tracing on). An explicit `-DLSS` wins over the saved mode. Optional shortcuts
+   that force flags live in `scripts/dev/`.
 
 The overlay (Insert) shows `DLSS ON <mode used>  <render> > <output>`. When DLSS is off it shows why.
 

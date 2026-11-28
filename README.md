@@ -15,7 +15,8 @@ no game files, code or assets.**
 3. **Start the game.** Drag your game folder onto **`Play-Scarlett.cmd`**.
    After the first time, just double-click `Play-Scarlett.cmd`: it remembers the folder.
 
-That is all. `Play-Scarlett.cmd` sets every setting this branch runs with, in Series X mode. The first start
+That is all. `Play-Scarlett.cmd` starts in **Series S** mode (ray tracing off, DLSS off) unless you change
+those in the in-game **F1** menu, which is saved and applied at the next start. The first start
 takes a few extra minutes while it prepares the game's shaders (see below); after that it starts straight away.
 
 Good to know:
@@ -36,12 +37,14 @@ Good to know:
   sessions are smoother.
 - **Controls:** an Xbox controller works. On the keyboard: W A S D move, I J K L camera, Enter = A, Backspace = B,
   X and Y, Z / C = left / right trigger, Q / E = LB / RB, arrows = D-pad, Esc = Menu, Tab = View.
-- **Do not use `Play-VIctory.cmd`** for this: that is the base's launcher, with Series S and other settings.
-- **Ray tracing** is off by default (the game's own, much slower). To turn it on, start it from PowerShell:
-
-  ```powershell
-  .\scripts\play-scarlett.ps1 -RayTracing
-  ```
+- **Do not use `Play-VIctory.cmd`** for this: that is the base's launcher, with different settings.
+- **In the game, F1** opens a settings menu (console, ray tracing, DLSS, overlay, and the performance rows).
+  What you change is saved to `%LOCALAPPDATA%\victory\victory-settings.txt` and applied the next time you
+  start from `Play-Scarlett.cmd`.
+- **Ray tracing** is off by default (the game's own, much slower). Turn it on from the F1 menu, or from PowerShell
+  with `.\scripts\play-scarlett.ps1 -RayTracing`. `-NoRayTracing` forces it off even if the menu saved it on.
+- **DLSS** (Series S): run `Get-NVIDIA-DLSS.cmd` once, then pick a DLSS mode in the F1 menu (or pass `-DLSS quality`).
+  See `docs/dlss.md`.
 
 - **The violet glow on bushes, trees and palms** that the base shows with ray tracing off is gone by default
   (`-NoProbeRays` brings the base's picture back). The first start after this update re-translates shaders.
@@ -246,7 +249,8 @@ own mapping calls, lingering purple patches, meshes stretching for a moment, the
 
 ## Where things are
 
-- `Play-Scarlett.cmd`, `scripts/play-scarlett.ps1`: the launcher.
+- `Play-Scarlett.cmd`, `scripts/play-scarlett.ps1`: the launcher. Optional older shortcuts that force a
+  console, ray tracing or DLSS flag live in `scripts/dev/`.
 - `tools/docs/picture-settings-checklist.md`: every picture setting against another cool_fox build's.
 - `tools/`: the measuring scripts (`run-auto-coolfox.sh`: hands-off run with watchdog; `run-compare.sh`,
   `run-freezes.sh`, `run-focus.sh`), notes (`tools/docs`: what was measured, tried and rejected; `fox-port-*.md` list
