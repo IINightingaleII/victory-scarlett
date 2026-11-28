@@ -30,7 +30,10 @@
 # Settings saved by the in-game menu (F1) live in %LOCALAPPDATA%\victory\victory-settings.txt (or the file named by
 # $env:VICTORY_SETTINGS_FILE when this script starts), as KEY=value lines. At every start: this script's defaults,
 # then that file, then -More (last word). A line with an empty value removes that key. VICTORY_GAME_DIR,
-# VICTORY_CACHE_DIR and VICTORY_DATA_DIR are never taken from the file. Delete the file to go back to the defaults.
+# VICTORY_CACHE_DIR and VICTORY_DATA_DIR are never taken from the file. VICTORY_CONSOLE and VICTORY_RAY_TRACING
+# become this script's -Console and -RayTracing (before the Series S 768 reserve and the ray-tracing block),
+# unless those flags are given on the command line (they then win). Junk or empty values are ignored.
+# Delete the file to go back to the defaults.
 #
 # Before the game starts, the game's shaders are translated ahead (victory.exe shaders <shaders.rpf>) whenever
 # that is needed: on the first start, after a new build of victory.exe, and after a change of a setting that
@@ -83,6 +86,27 @@ New-Item -ItemType Directory -Force -Path $Cache, $Data | Out-Null
 $settingsOverride = $env:VICTORY_SETTINGS_FILE
 # Settings left in this window by an earlier start go: only what is below counts.
 Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+
+# The menu's CONSOLE and RAY TRACING rows (F1) are this script's own switches: what it saved there is -Console
+# and -RayTracing for this start, so they are read here, before the Series S 768 reserve and the ray-tracing
+# block. A -Console / -RayTracing given on the command line wins over the file. Junk or empty values are ignored.
+$settingsFile = if ($settingsOverride) { $settingsOverride } else { Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt' }
+$fromFile = [ordered]@{}
+if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
+    foreach ($line in Get-Content -LiteralPath $settingsFile) {
+        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $fromFile[$Matches[1]] = $Matches[2].Trim() }
+    }
+}
+$consoleFrom = if ($PSBoundParameters.ContainsKey('Console')) { 'command line' } else { 'default' }
+$rayFrom = if ($PSBoundParameters.ContainsKey('RayTracing')) { 'command line' } else { 'default' }
+if ($fromFile.Contains('VICTORY_CONSOLE') -and -not $PSBoundParameters.ContainsKey('Console')) {
+    $v = $fromFile['VICTORY_CONSOLE']
+    if ($v -in 'series-s', 'series-x') { $Console = $v; $consoleFrom = 'file' }
+}
+if ($fromFile.Contains('VICTORY_RAY_TRACING') -and -not $PSBoundParameters.ContainsKey('RayTracing')) {
+    $v = $fromFile['VICTORY_RAY_TRACING']
+    if ($v -in '0', '1') { $RayTracing = [switch]($v -eq '1'); $rayFrom = 'file' }
+}
 
 $set = [ordered]@{
     VICTORY_GAME_DIR  = $Game
@@ -203,27 +227,28 @@ if ($Console -eq 'series-s') {
     $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768'
 }
 # What the in-game menu saved (crates\victory-gpu\src\settings.rs): over the defaults above, under -More.
-$settingsFile = if ($settingsOverride) { $settingsOverride } else { Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt' }
-$fromFile = [ordered]@{}
-if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
-    foreach ($line in Get-Content -LiteralPath $settingsFile) {
-        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $fromFile[$Matches[1]] = $Matches[2].Trim() }
-    }
-    foreach ($k in $fromFile.Keys) {
-        if ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_SETTINGS_FILE') { continue }
-        if ($fromFile[$k] -eq '') { $set.Remove($k) } else { $set[$k] = $fromFile[$k] }
-    }
+# (The file was already read, above, so CONSOLE and RAY TRACING could drive this script's own switches.)
+foreach ($k in $fromFile.Keys) {
+    if ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_SETTINGS_FILE', 'VICTORY_CONSOLE', 'VICTORY_RAY_TRACING') { continue }
+    if ($fromFile[$k] -eq '') { $set.Remove($k) } else { $set[$k] = $fromFile[$k] }
 }
 $set.VICTORY_SETTINGS_FILE = $settingsFile
 foreach ($k in $More.Keys) { $set[$k] = [string]$More[$k] }
+# The resolved console and ray tracing, not the file's raw values (a command-line flag may have won).
+$set.VICTORY_CONSOLE = $Console
+$set.VICTORY_RAY_TRACING = if ($RayTracing) { '1' } else { '0' }
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 if ($DryRun) {
     Write-Host "Settings file: $settingsFile ($(if (Test-Path -LiteralPath $settingsFile -PathType Leaf) { "$($fromFile.Count) keys" } else { 'not there' }))"
+    Write-Host ("  console = {0}   [from {1}]" -f $Console, $consoleFrom)
+    Write-Host ("  ray tracing = {0}   [from {1}]" -f $(if ($RayTracing) { 'on' } else { 'off' }), $rayFrom)
     foreach ($k in $fromFile.Keys) {
-        $wins = if ($More.Contains($k)) { '-More' } elseif ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR') { 'ignored (launcher key)' } elseif ($fromFile[$k] -eq '') { 'file (unset)' } else { 'file' }
+        $wins = if ($k -in 'VICTORY_CONSOLE', 'VICTORY_RAY_TRACING') {
+            if ($k -eq 'VICTORY_CONSOLE') { $consoleFrom } else { $rayFrom }
+        } elseif ($More.Contains($k)) { '-More' } elseif ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR') { 'ignored (launcher key)' } elseif ($fromFile[$k] -eq '') { 'file (unset)' } else { 'file' }
         Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
     }
-    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK') {
+    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT') {
         Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
     }
     exit 0
