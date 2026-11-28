@@ -31,7 +31,8 @@ The overlay (Insert) shows `DLSS ON <mode used>  <render> > <output>`. When DLSS
   game passes no camera matrices, so a projection is built from the field of view (Super Resolution reads none).
 - The game picks its own render size; there is no image patch in this build. The DLSS mode used is the one
   whose optimal render size holds the game's (Series S 1280x720 into 1920x1080 is quality). The asked mode is
-  logged and shown beside the used mode when they differ.
+  logged, and the overlay says what runs and what was asked ("DLSS QUALITY (GAME RENDERS 720P, ASKED PERF)"). So on
+  Series S without the image patch every mode but off runs as quality; the F1 row says so under it.
 - The host device is handed to Streamline (`slSetD3DDevice`). The device, its queue and our swap chain stay
   ours: nothing of D3D12 or DXGI is hooked or proxied, and the present, the overlay and F11 are unchanged.
 - `sl.interposer.dll` is loaded only after an offline Authenticode check that its signer is NVIDIA

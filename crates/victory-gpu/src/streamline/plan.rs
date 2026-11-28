@@ -463,6 +463,17 @@ pub fn nvidia_signer(name: &str) -> bool {
 /// The overlay's longest line (`crate::host::panel`'s columns).
 pub const OVERLAY_COLUMNS: usize = 50;
 
+/// The asked mode as the overlay's line has room for it.
+fn asked_short(mode: Mode) -> &'static str {
+    match mode {
+        Mode::UltraPerformance => "ULTRA PERF",
+        Mode::Performance => "PERF",
+        Mode::Balanced => "BALANCED",
+        Mode::Quality => "QUALITY",
+        Mode::Dlaa => "DLAA",
+    }
+}
+
 /// The overlay's DLSS line and whether it is a warning. `asked`: the mode
 /// when Streamline loaded with DLSS; `live`: DLSS has a device and is not
 /// given up; `shown`: render, output and `sl::DLSSMode` of the last upscaling
@@ -476,13 +487,20 @@ pub fn overlay_text(
     let (mut text, warn) = match (asked, live, shown) {
         (Some(mode), true, Some((render, output, used))) => {
             let used_name = sl_mode_name(used).to_ascii_uppercase();
-            let mut text = format!(
-                "DLSS ON {used_name}  {}X{} > {}X{}",
-                render[0], render[1], output[0], output[1]
-            );
-            if mode.sl_mode() != used {
-                text += &format!("  ASK {}", mode.name().to_ascii_uppercase());
-            }
+            // The title, not the menu, picks the render size, so a mode other than the one
+            // that fits it is not what runs: say what runs, why, and what was asked.
+            let text = if mode.sl_mode() != used {
+                format!(
+                    "DLSS {used_name} (GAME RENDERS {}P, ASKED {})",
+                    render[1],
+                    asked_short(mode)
+                )
+            } else {
+                format!(
+                    "DLSS ON {used_name}  {}X{} > {}X{}",
+                    render[0], render[1], output[0], output[1]
+                )
+            };
             (text, false)
         }
         (Some(mode), true, None) => (
@@ -782,7 +800,7 @@ mod tests {
         assert_eq!(
             line(Some(Mode::Dlaa), true, quality, None),
             (
-                "DLSS ON QUALITY  1280X720 > 1920X1080  ASK DLAA".to_owned(),
+                "DLSS QUALITY (GAME RENDERS 720P, ASKED DLAA)".to_owned(),
                 false
             )
         );
@@ -818,5 +836,15 @@ mod tests {
             None,
         );
         assert!(long.0.len() <= OVERLAY_COLUMNS);
+        // The title keeps 720p: whatever was asked, quality runs, and the line says so.
+        for (mode, asked) in [
+            (Mode::Balanced, "BALANCED"),
+            (Mode::Performance, "PERF"),
+            (Mode::UltraPerformance, "ULTRA PERF"),
+        ] {
+            let (text, warn) = line(Some(mode), true, quality, None);
+            assert_eq!(text, format!("DLSS QUALITY (GAME RENDERS 720P, ASKED {asked})"));
+            assert!(text.len() <= OVERLAY_COLUMNS && !warn);
+        }
     }
 }

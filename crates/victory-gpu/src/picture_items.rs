@@ -69,7 +69,8 @@ fn read_overlay() -> String {
     }
 }
 
-const DLSS_NOTE: &str = "SERIES S ONLY. THE GAME KEEPS ITS RENDER SIZE, SO THE MODE USED FOLLOWS IT. NEEDS THE NVIDIA FILES";
+const DLSS_NOTE: &str = "SERIES S RENDERS 720P: THIS IS WHAT RUNS. NEEDS THE NVIDIA FILES";
+const DLSS_NOTE_AS_QUALITY: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY. NEEDS THE NVIDIA FILES";
 
 /// The picture rows.
 pub(crate) static ITEMS: [Item; 4] = [
@@ -88,11 +89,11 @@ pub(crate) static ITEMS: [Item; 4] = [
         apply: Apply::Restart,
         owner: Owner::Picture,
         warnings: &[
-            ("dlaa", DLSS_NOTE),
+            ("dlaa", DLSS_NOTE_AS_QUALITY),
             ("quality", DLSS_NOTE),
-            ("balanced", DLSS_NOTE),
-            ("performance", DLSS_NOTE),
-            ("ultraperformance", DLSS_NOTE),
+            ("balanced", DLSS_NOTE_AS_QUALITY),
+            ("performance", DLSS_NOTE_AS_QUALITY),
+            ("ultraperformance", DLSS_NOTE_AS_QUALITY),
         ],
         poke: None,
         read: None,
@@ -148,3 +149,26 @@ pub(crate) static ITEMS: [Item; 4] = [
         read: Some(read_overlay),
     },
 ];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dlss_mode_row_says_the_game_keeps_720p() {
+        let row = &ITEMS[0];
+        assert_eq!(row.var, "VICTORY_DLSS_MODE");
+        for (value, _) in row.values.iter().filter(|(v, _)| *v != "off") {
+            let note = row
+                .warnings
+                .iter()
+                .find(|(v, _)| v == value)
+                .unwrap_or_else(|| panic!("{value} has no note"))
+                .1;
+            assert!(note.contains("720P"), "{value}: {note}");
+            // Quality is what runs for every mode but quality itself, which says so plainly.
+            assert_eq!(note.contains("ACTS AS QUALITY"), *value != "quality", "{value}");
+            // The menu shows three lines of its width less the "! ".
+            assert!(note.len() <= 3 * 46, "{value}: too long");
+        }
+    }
+}
