@@ -178,7 +178,7 @@ foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 $rpf = Join-Path $Game 'shaders.rpf'
 $mark = Join-Path $Cache $(if ($RayTracing) { 'scarlett-shaders-ahead-rt.txt' } else { 'scarlett-shaders-ahead.txt' })
 $built = Get-Item -LiteralPath $Victory
-$stamp = '{0}|{1}|{2}|probe={3}|rays={4}|whole={5}|pairs={6}|loopexits={7}|nanguards={8}' -f $built.Length, $built.LastWriteTimeUtc.Ticks, $Build, $set['VICTORY_PROBE_RAYS'], $set['VICTORY_BVH_BUILDER'], $set['VICTORY_WHOLE_SECTIONS'], $set['VICTORY_WAVE_PAIRS_FIRST'], $set['VICTORY_LOOP_EXITS'], $set['VICTORY_NAN_GUARD_STORES']
+$stamp = '{0}|{1}|{2}|probe={3}|rays={4}|whole={5}|pairs={6}|loopexits={7}|nanguards={8}|nvfix={9}' -f $built.Length, $built.LastWriteTimeUtc.Ticks, $Build, $set['VICTORY_PROBE_RAYS'], $set['VICTORY_BVH_BUILDER'], $set['VICTORY_WHOLE_SECTIONS'], $set['VICTORY_WAVE_PAIRS_FIRST'], $set['VICTORY_LOOP_EXITS'], $set['VICTORY_NAN_GUARD_STORES'], '1'
 $have = if (Test-Path -LiteralPath $mark) { Get-Content -LiteralPath $mark -TotalCount 1 } else { '' }
 if (-not $NoPrecompile -and $have -ne $stamp) {
     if (Test-Path -LiteralPath $rpf -PathType Leaf) {
