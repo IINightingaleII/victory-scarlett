@@ -241,13 +241,57 @@ static FULLSCREEN: Mutex<Vec<(usize, isize, isize, RECT)>> = Mutex::new(Vec::new
 /// (`host::panel`). Counted, never consumed: the title still gets the key.
 static OVERLAY_PRESSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Counts a first `Insert` key-down (not an auto-repeat) for the overlay.
+/// Counts a first `Insert` key-down (not an auto-repeat) for the overlay, and notes the keys
+/// of the F1 menu ([`take_menu_keys`]).
 fn note_overlay_key(message: u32, wparam: usize, lparam: isize) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_INSERT;
     const REPEAT: isize = 1 << 30;
+    note_menu_key(message, wparam, lparam);
     if message == WM_KEYDOWN && wparam == VK_INSERT as usize && lparam & REPEAT == 0 {
         OVERLAY_PRESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Key-downs the F1 menu (`host::menu`) reads: `F1` always, the keys it moves and changes
+/// with only while it is shown (`crate::settings::MENU_OPEN`). Noted, never consumed, like
+/// `Insert`: with the menu shown the title's input module holds the keyboard back instead.
+static MENU_KEYS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+/// The most kept unread (a build without the menu never reads them).
+const MENU_KEYS_KEPT: usize = 64;
+
+/// Whether a key-down of `key` (`repeat`: an auto-repeat) is one the menu reads, `open`: shown.
+pub(crate) fn is_menu_key(key: usize, repeat: bool, open: bool) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    };
+    let key = key as u16;
+    match key {
+        VK_F1 => !repeat,
+        VK_ESCAPE | VK_RETURN | VK_DELETE | VK_BACK => open && !repeat,
+        VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => open,
+        _ => false,
+    }
+}
+
+fn note_menu_key(message: u32, wparam: usize, lparam: isize) {
+    const REPEAT: isize = 1 << 30;
+    if message != WM_KEYDOWN || wparam > 0xFF {
+        return;
+    }
+    let open = crate::settings::MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+    if !is_menu_key(wparam, lparam & REPEAT != 0, open) {
+        return;
+    }
+    let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.len() == MENU_KEYS_KEPT {
+        keys.remove(0);
+    }
+    keys.push(wparam as u16);
+}
+
+/// The menu's keys (virtual-key codes) pressed since the last call, oldest first.
+pub fn take_menu_keys() -> Vec<u16> {
+    std::mem::take(&mut *MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The `Insert` presses counted since the last call.
@@ -580,6 +624,39 @@ mod tests {
         note_overlay_key(WM_SYSKEYDOWN, VK_INSERT as usize, 0);
         assert_eq!(take_overlay_presses(), 1);
         assert_eq!(take_overlay_presses(), 0);
+    }
+
+    #[test]
+    fn menu_keys_are_noted_without_being_consumed_and_the_moving_ones_only_while_it_is_open() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::UI::WindowsAndMessaging::WM_KEYUP;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_DOWN, VK_ESCAPE, VK_F1, VK_F11, VK_INSERT, VK_RETURN,
+        };
+        let _ = take_menu_keys();
+        crate::settings::MENU_OPEN.store(false, Relaxed);
+        // Shut: only F1 (once per press); the title still gets every key.
+        assert!(!maybe_toggle_fullscreen(0, WM_KEYDOWN, VK_F1 as usize, 0));
+        note_overlay_key(WM_KEYDOWN, VK_F1 as usize, 1 << 30);
+        note_overlay_key(WM_KEYDOWN, VK_DOWN as usize, 0);
+        note_overlay_key(WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        assert_eq!(take_menu_keys(), vec![VK_F1]);
+        // Open: the moving keys too, arrows repeating; never F11 or Insert, and no key-ups.
+        crate::settings::MENU_OPEN.store(true, Relaxed);
+        note_overlay_key(WM_KEYDOWN, VK_DOWN as usize, 1 << 30);
+        note_overlay_key(WM_KEYDOWN, VK_RETURN as usize, 1 << 30);
+        note_overlay_key(WM_KEYDOWN, VK_RETURN as usize, 0);
+        note_overlay_key(WM_KEYDOWN, VK_F11 as usize, 0);
+        note_overlay_key(WM_KEYDOWN, VK_INSERT as usize, 0);
+        note_overlay_key(WM_KEYUP, VK_ESCAPE as usize, 0);
+        crate::settings::MENU_OPEN.store(false, Relaxed);
+        assert_eq!(take_menu_keys(), vec![VK_DOWN, VK_RETURN]);
+        // Unread keys are capped.
+        for _ in 0..MENU_KEYS_KEPT + 10 {
+            note_overlay_key(WM_KEYDOWN, VK_F1 as usize, 0);
+        }
+        assert_eq!(take_menu_keys().len(), MENU_KEYS_KEPT);
+        let _ = take_overlay_presses();
     }
 
     #[test]

@@ -75,3 +75,24 @@ On Series X the game does not use its FSR path, so DLSS stays off there.
 - Ray tracing on: noisy ray-traced reflections and shadows go through DLSS's temporal accumulation (Ray
   Reconstruction is not used), so expect some shimmer or slow ghosting on reflective surfaces. That is a
   known limit, not a fault of the hook.
+
+## The F1 menu (diagnostics builds)
+
+`F1` shows and hides the settings menu (`crates/victory-gpu/src/host/menu.rs`, the rows from
+`settings::items()`), drawn in the middle of the picture. Up/Down pick a row, Left/Right/Enter change it,
+Delete (or Backspace) resets the row to the launcher's value, Esc or F1 closes. `F11` and `Insert` are not
+taken. While it is open the title gets no keyboard (`gameinput.rs`, through `settings::MENU_OPEN`) and no
+stand-in pad from it; a real gamepad still works. The DLSS rows are under PICTURE:
+
+| Row | Variable | When it applies |
+|---|---|---|
+| DLSS MODE | `VICTORY_DLSS_MODE` (off, dlaa, quality, balanced, performance, ultraperformance) | next start `[R]` |
+| DLSS MODEL | `VICTORY_DLSS_PRESET` (default, k, j, m, l, e, f) | next start `[R]` |
+| DLSS TAKES THE UPSCALE | `VICTORY_DLSS_ACTIVE` (1, 0) | at once: 0 gives the upscale back to the game's FSR; 1 takes it with a fresh history |
+| STATISTICS OVERLAY | `VICTORY_OVERLAY` (1, 0) | at once (what `Insert` does) |
+
+Changes are saved to `%LOCALAPPDATA%\victory\victory-settings.txt`, which `scripts\play-scarlett.ps1` applies
+over its defaults at every start. The DLSS mode needs a restart because Streamline is loaded before the device
+exists. A saved DLSS mode works without `-DLSS`: the NVIDIA files are looked for in `nvidia-sdk\` of the
+current folder, then of the repository `victory.exe` sits in (`target\diag\victory.exe`). There is no render
+size row: without the image patch the title keeps its own render size on Series S.

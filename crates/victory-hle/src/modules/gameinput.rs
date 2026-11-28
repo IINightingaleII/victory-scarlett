@@ -1616,7 +1616,9 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            if focused() {
+            // The F1 settings menu is shown (`victory_gpu::settings::MENU_OPEN`): the title gets no
+            // keyboard, and so no stand-in pad from it either. Real gamepads (`pad`) are left alone.
+            if focused() && !menu_open() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1656,6 +1658,11 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+    }
+
+    /// Whether the F1 settings menu is shown and holds the keyboard.
+    fn menu_open() -> bool {
+        victory_gpu::settings::MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for

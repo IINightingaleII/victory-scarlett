@@ -4104,7 +4104,9 @@ pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
-mod panel;
+mod menu;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod panel;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -9971,6 +9973,8 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    #[cfg(feature = "diagnostics")]
+    menu: menu::Menu,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10634,7 +10638,10 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             #[cfg(feature = "diagnostics")]
-            p.panel.draw(self, copy, &back, (width, height), format);
+            {
+                p.panel.draw(self, copy, &back, (width, height), format);
+                p.menu.draw(self, copy, &back, (width, height), format);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10684,7 +10691,10 @@ impl Host {
             let _ = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| p.swap_chain.Present(0, DXGI_PRESENT(flags)));
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
-            p.panel.frame(p.meter.line_due());
+            {
+                p.panel.frame(p.meter.line_due());
+                p.menu.frame();
+            }
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -10743,6 +10753,8 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                #[cfg(feature = "diagnostics")]
+                menu: menu::Menu::new(),
             })
         }
     }

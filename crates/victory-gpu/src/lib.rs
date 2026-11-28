@@ -78,6 +78,8 @@ pub mod resource;
 pub mod root;
 /// The settings store behind the F1 menu: live and restart-only switches, saved to `victory-settings.txt`.
 pub mod settings;
+/// The F1 menu's picture rows (DLSS, overlay): what `settings::picture_items` returns.
+mod picture_items;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

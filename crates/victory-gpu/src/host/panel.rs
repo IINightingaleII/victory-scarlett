@@ -33,11 +33,11 @@ const EVERY: Duration = Duration::from_millis(500);
 
 /// A character's dots, and with the space beside and below it.
 const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
+pub(super) const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, the most lines, and the box's rim in dots.
-const COLUMNS: u32 = 50;
+pub(super) const COLUMNS: u32 = 50;
 const MAX_LINES: u32 = 24;
-const RIM: u32 = 4;
+pub(super) const RIM: u32 = 4;
 /// The frame-time graph under the text: its height and the gap above it,
 /// in dots; one column of dots a frame.
 const GRAPH: u32 = 26;
@@ -54,12 +54,12 @@ const UPLOADS: usize = 4;
 
 /// Colours of the dots (the shader's `INK`).
 const INK_BACK: u8 = 0;
-const INK_WHITE: u8 = 1;
-const INK_HEAD: u8 = 2;
-const INK_GOOD: u8 = 3;
-const INK_WARN: u8 = 4;
+pub(super) const INK_WHITE: u8 = 1;
+pub(super) const INK_HEAD: u8 = 2;
+pub(super) const INK_GOOD: u8 = 3;
+pub(super) const INK_WARN: u8 = 4;
 const INK_BAD: u8 = 5;
-const INK_DIM: u8 = 6;
+pub(super) const INK_DIM: u8 = 6;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -72,15 +72,25 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
+/// Shows or hides it (the F1 menu's row; `Insert` does the same).
+pub(crate) fn set_shown(on: bool) {
+    shown().store(on, Ordering::Relaxed);
+}
+
+/// Whether it is shown now.
+pub(crate) fn is_shown() -> bool {
+    shown().load(Ordering::Relaxed)
+}
+
 /// The key went down since the last call (`down` holds its last state).
-fn went_down(down: &AtomicBool, key: u16) -> bool {
+pub(super) fn went_down(down: &AtomicBool, key: u16) -> bool {
     // SAFETY: a plain query.
     let now = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
     !down.swap(now, Ordering::Relaxed) && now
 }
 
 /// One of our windows is in front.
-fn ours_in_front() -> bool {
+pub(super) fn ours_in_front() -> bool {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
@@ -89,7 +99,7 @@ fn ours_in_front() -> bool {
 
 /// Seven rows of five dots, the leftmost the highest bit.
 #[rustfmt::skip]
-const fn glyph(c: u8) -> [u8; 7] {
+pub(super) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
@@ -156,17 +166,17 @@ const PITCH: u32 = WIDTH.next_multiple_of(4);
 const fn height(lines: u32) -> u32 {
     2 * RIM + lines * CELL.1 + GRAPH_GAP + GRAPH
 }
-const MAX_HEIGHT: u32 = height(MAX_LINES);
+pub(super) const MAX_HEIGHT: u32 = height(MAX_LINES);
 const BYTES: u64 = PITCH as u64 * MAX_HEIGHT as u64;
 
 /// Pixels to a dot for a picture that high: two at 1080 and 1440 lines,
 /// four at 2160.
-fn scale(height: u32) -> u32 {
+pub(super) fn scale(height: u32) -> u32 {
     (height / 540).max(1)
 }
 
 /// A line of text and its colour.
-type Line = (String, u8);
+pub(super) type Line = (String, u8);
 
 /// The dot `x`, `y` of the text: its colour, or none.
 fn ink(lines: &[Line], x: u32, y: u32) -> Option<u8> {
@@ -178,6 +188,26 @@ fn ink(lines: &[Line], x: u32, y: u32) -> Option<u8> {
     let c = *text.as_bytes().get((x / CELL.0) as usize)?;
     let lit = (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0;
     lit.then_some(*colour)
+}
+
+/// The most lines of text [`paint_plain`] takes: the room [`Pass`] has for a picture.
+pub(super) const PLAIN_LINES: u32 = (MAX_HEIGHT - 2 * RIM) / CELL.1;
+
+/// The box as a dot a byte, rows of [`PITCH`] bytes, and its height in
+/// dots: `lines` (at most [`PLAIN_LINES`]) and nothing under them (the menu's).
+pub(super) fn paint_plain(lines: &[Line]) -> (Vec<u8>, u32) {
+    let lines = &lines[..lines.len().min(PLAIN_LINES as usize)];
+    let h = 2 * RIM + lines.len() as u32 * CELL.1;
+    let mut out = vec![INK_BACK; (PITCH * h) as usize];
+    for y in RIM..h - RIM {
+        let row = (y * PITCH) as usize;
+        for x in RIM..WIDTH - RIM {
+            if let Some(colour) = ink(lines, x, y) {
+                out[row + x as usize] = colour;
+            }
+        }
+    }
+    (out, h)
 }
 
 /// The box as a dot a byte, rows of [`PITCH`] bytes, and its height in
@@ -433,7 +463,7 @@ fn text(l: &Look) -> Vec<Line> {
     for line in wrapped(&format!("{count} VICTORY_ SET:"), set, 3) {
         out.push((line, INK_DIM));
     }
-    out.push((format!("OVERLAY CPU {:.0} US/F   INSERT HIDES", l.cost), INK_DIM));
+    out.push((format!("OVERLAY CPU {:.0} US/F   INSERT HIDES  F1 MENU", l.cost), INK_DIM));
     out
 }
 
@@ -471,7 +501,7 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 }
 
 /// The pass for one format of the swap chain.
-struct Pass {
+pub(super) struct Pass {
     format: DXGI_FORMAT,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -487,7 +517,7 @@ struct Pass {
 unsafe impl Send for Pass {}
 
 impl Pass {
-    fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Pass> {
+    pub(super) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Pass> {
         let (vs, ps) = (compile(s!("vs"), s!("vs_5_1"))?, compile(s!("ps"), s!("ps_5_1"))?);
         let uploads = (0..UPLOADS)
             .map(|_| host.upload_buffer(BYTES))
@@ -557,8 +587,17 @@ impl Pass {
         }
     }
 
+    pub(super) fn format(&self) -> DXGI_FORMAT {
+        self.format
+    }
+
     fn write(&mut self, lines: &[Line], frames: &[f32]) {
         let (picture, h) = paint(lines, frames);
+        self.write_picture(&picture, h);
+    }
+
+    /// Puts a painted box (`paint`'s or `paint_plain`'s) of `h` dots in height where the card reads it next.
+    pub(super) fn write_picture(&mut self, picture: &[u8], h: u32) {
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of at least the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -566,12 +605,29 @@ impl Pass {
     }
 
     /// Records the box drawn over `back` (a `width` by `height` buffer in
-    /// the state to be copied into, and left in it) with `scale` pixels a dot.
-    fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, (width, height): (u32, u32), scale: u32) {
+    /// the state to be copied into, and left in it) with `scale` pixels a dot,
+    /// in the upper right corner.
+    fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, size: (u32, u32), scale: u32) {
+        self.record_at(host, list, back, size, scale, false);
+    }
+
+    /// As [`Pass::record`], in the upper right corner or (`centred`) the middle of the picture.
+    pub(super) fn record_at(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        scale: u32,
+        centred: bool,
+    ) {
         let (w, h) = (WIDTH * scale, self.dots_high * scale);
         let margin = 6 * scale;
-        let left = width.saturating_sub(w + margin);
-        let top = margin.min(height.saturating_sub(h));
+        let (left, top) = if centred {
+            (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2)
+        } else {
+            (width.saturating_sub(w + margin), margin.min(height.saturating_sub(h)))
+        };
         let constants: [u32; 8] = [left, top, scale, PITCH, WIDTH, self.dots_high, BACK_ALPHA.to_bits(), 0];
         // SAFETY: an open list, live resources and our own heap; the
         // constants outlive the call.
@@ -787,6 +843,21 @@ mod tests {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
             }
         }
+    }
+
+    #[test]
+    fn a_plain_box_has_no_graph_and_fits_the_uploads() {
+        let lines = vec![("I".to_owned(), INK_WHITE), (" i".to_owned(), INK_HEAD)];
+        let (dots, h) = paint_plain(&lines);
+        assert_eq!(h, 2 * RIM + 2 * CELL.1);
+        assert_eq!(dots.len(), (PITCH * h) as usize);
+        assert_eq!(dots[(RIM * PITCH + RIM + 2) as usize], INK_WHITE);
+        assert_eq!(dots[((RIM + CELL.1) * PITCH + RIM + CELL.0 + 2) as usize], INK_HEAD);
+        // The most lines still fit what a pass uploads, and more are cut.
+        let many: Vec<Line> = (0..PLAIN_LINES + 5).map(|_| ("I".to_owned(), INK_WHITE)).collect();
+        let (dots, h) = paint_plain(&many);
+        assert_eq!(h, 2 * RIM + PLAIN_LINES * CELL.1);
+        assert!(h <= MAX_HEIGHT && dots.len() as u64 <= BYTES);
     }
 
     #[test]

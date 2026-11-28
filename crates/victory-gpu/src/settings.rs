@@ -278,7 +278,7 @@ pub fn perf_items() -> &'static [Item] {
 /// are the strings the launcher/env already understand (`VICTORY_DLSS_MODE`
 /// takes `quality`, ...), because the file is merged into the environment at start.
 pub fn picture_items() -> &'static [Item] {
-    &[]
+    &crate::picture_items::ITEMS
 }
 
 /// Every row: [`perf_items`] then [`picture_items`].
@@ -466,7 +466,7 @@ mod tests {
                 assert!(label.bytes().all(|b| !b.is_ascii_lowercase()), "{label}");
             }
         }
-        assert!(picture_items().is_empty());
+        assert!(picture_items().iter().all(|i| i.owner == Owner::Picture));
         for rejected in ["VICTORY_TEXTURE_RAM_CAPS", "VICTORY_VRAM_RAW_PCT", "VICTORY_UNMAP_EXACT", "VICTORY_PAGE_MIGRATE", "VICTORY_FRAMEGEN"] {
             assert!(find(rejected).is_none(), "{rejected}");
         }
