@@ -11,6 +11,11 @@
 #              and is slow; faces can be missing in that first run and are right from the second.
 # -Data        saves (default: %LOCALAPPDATA%\victory-scarlett\data)
 # -RayTracing  the title's own ray tracing (VICTORY_BVH_BUILDER=1): better light, much slower. Off by default.
+# -DLSS        dlaa | quality | balanced | performance | ultraperformance: NVIDIA DLSS Super Resolution in place of
+#              the game's own FSR upscaling (Series S only for now; works with and without -RayTracing). Off by
+#              default. Needs NVIDIA's files once: run Get-NVIDIA-DLSS.cmd. The game keeps its own render size, so
+#              the DLSS mode used follows it (the overlay, Insert, shows both). Without the files, or on a card or
+#              driver without DLSS, the game's own FSR upscales and the log says why.
 # -AutoStart   presses through the start screens by itself, for a fresh start with no save
 # -NoProbeRays the base's picture with ray tracing off: bushes, trees and palms glow violet. By default the
 #              title's light probes are activated and every ray misses, as with an empty ray-tracing
@@ -36,6 +41,7 @@ param(
     [string]$Cache = '',
     [string]$Data = '',
     [switch]$RayTracing,
+    [ValidateSet('', 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$DLSS = '',
     [switch]$AutoStart,
     [switch]$NoProbeRays,
     [switch]$ProbeRays,
@@ -166,6 +172,18 @@ if (-not $RayTracing) {
     # Cap BVH address arenas on card VRAM so 8 GB GPUs stay under DXGI budget (excess spills cleanly)
     $set.VICTORY_MEMORY_CARD_MB = '1536'
 }
+if ($DLSS -and $DLSS -ne 'off') {
+    # DLSS Super Resolution through NVIDIA Streamline (loaded at run time from nvidia-sdk\, never part of the
+    # repository). Runtime only: no shader is translated again for it.
+    $set.VICTORY_DLSS_MODE = $DLSS
+    $set.VICTORY_STREAMLINE_DIR = Join-Path $root 'nvidia-sdk\Streamline\bin\x64'
+    if (-not (Test-Path -LiteralPath (Join-Path $set.VICTORY_STREAMLINE_DIR 'sl.interposer.dll') -PathType Leaf)) {
+        Write-Warning "No NVIDIA DLSS files in $($set.VICTORY_STREAMLINE_DIR): run Get-NVIDIA-DLSS.cmd once. The game's own FSR upscales meanwhile."
+    }
+    if ($Console -ne 'series-s') {
+        Write-Warning 'DLSS is Series S only for now (-Console series-s): on Series X the game does not use its FSR path, so DLSS stays off.'
+    }
+}
 if ($AutoStart) {
     $set.VICTORY_AUTO_INPUT = 'd>=15,rep(A,1,d<10),w3,d>=20,w1,rep(A,1,d>=35),w1.5,Down,w7,Down,w0.6,A,w1.5,A,w0.7,Down,w0.5,A,w0.7,Down,w0.5,A'
 }
@@ -199,11 +217,12 @@ if (-not $env:VICTORY_LOG_FILE) {
     $logDir = Join-Path $root 'logs'
     New-Item -ItemType Directory -Force -Path $logDir | Out-Null
     $modeTag = if ($RayTracing) { "$Console-rt" } else { $Console }
+    if ($set.Contains('VICTORY_DLSS_MODE')) { $modeTag = "$modeTag-dlss-$($set['VICTORY_DLSS_MODE'])" }
     $logFile = Join-Path $logDir ("run-{0}-{1}.log" -f $modeTag, (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $env:VICTORY_LOG_FILE = $logFile
 }
 $consoleLabel = if ($Console -eq 'series-s') { 'Series S' } else { 'Series X' }
-Write-Host ("{0} mode, {1} build, ray tracing {2}, memory hooks {3}" -f $consoleLabel, $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }))
+Write-Host ("{0} mode, {1} build, ray tracing {2}, memory hooks {3}, DLSS {4}" -f $consoleLabel, $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }), $(if ($set.Contains('VICTORY_DLSS_MODE')) { $set['VICTORY_DLSS_MODE'] } else { 'off' }))
 Write-Host "Cache: $Cache"
 Write-Host "Saves: $Data"
 Write-Host "Log:   $($env:VICTORY_LOG_FILE)"

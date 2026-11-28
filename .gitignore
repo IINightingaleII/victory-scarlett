@@ -79,3 +79,6 @@ Thumbs.db
 
 # The launcher remembers the game folder here (a local path: not for the repository)
 game-folder.txt
+
+# NVIDIA's own files (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA; never part of this repository)
+/nvidia-sdk/
