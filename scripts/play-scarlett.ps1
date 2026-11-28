@@ -1,10 +1,10 @@
-# Starts the title in Series X mode with this branch's current settings.
+# Starts the title in Series S mode with this branch's current settings.
 #
 #   .\scripts\play-scarlett.ps1 -Game 'D:\Games\MyDump'
 #
 # -Game        your own dump: the folder with game_scarlett_master.exe (or that file itself).
 #              Remembered in game-folder.txt next to the repository's README, so later starts need no -Game.
-# -Console     series-x (default) or series-s: the console model the title sees (device type, memory).
+# -Console     series-s (default) or series-x: the console model the title sees (device type, memory).
 # -Build       diag (default: the build all measurements are of) or release
 # -Victory     another victory.exe than target\<Build>\victory.exe
 # -Cache       shader and pipeline caches (default: %LOCALAPPDATA%\victory-scarlett\cache). A first run fills them
@@ -45,7 +45,7 @@
 param(
     [string]$Game = '',
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
-    [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
+    [ValidateSet('series-x', 'series-s')][string]$Console = 'series-s',
     [string]$Victory = '',
     [string]$Cache = '',
     [string]$Data = '',
