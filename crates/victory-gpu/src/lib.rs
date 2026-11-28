@@ -76,6 +76,8 @@ pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
+/// The settings store behind the F1 menu: live and restart-only switches, saved to `victory-settings.txt`.
+pub mod settings;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

@@ -1914,13 +1914,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
-    });
+    let most = targets_room_cap();
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
@@ -1952,14 +1946,64 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
-    })
+pub(crate) fn room_percent() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = ROOM_PERCENT.load(Relaxed);
+    if now != UNREAD {
+        return now;
+    }
+    let from_env = std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(90, |percent| percent.clamp(50, 97));
+    // (A `set_room_percent` that came first stays.)
+    ROOM_PERCENT.compare_exchange(UNREAD, from_env, Relaxed, Relaxed).unwrap_or_else(|set| set)
+}
+
+/// Not read from the environment yet (the two live settings below).
+#[cfg(windows)]
+const UNREAD: u64 = u64::MAX;
+
+/// [`room_percent`]'s value; the settings store (`crate::settings`) changes it while the title runs.
+#[cfg(windows)]
+static ROOM_PERCENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(UNREAD);
+
+/// [`targets_room_kept`]'s cap in bytes, likewise.
+#[cfg(windows)]
+static TARGETS_ROOM_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(UNREAD);
+
+/// The cap on the room kept for render targets, in bytes: 3,072 MB unless
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` says another (up to 8,192), or the settings store changed it.
+#[cfg(windows)]
+fn targets_room_cap() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = TARGETS_ROOM_CAP.load(Relaxed);
+    if now != UNREAD {
+        return now;
+    }
+    let from_env = std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(3072 << 20, |mb| mb.min(8192) << 20);
+    TARGETS_ROOM_CAP.compare_exchange(UNREAD, from_env, Relaxed, Relaxed).unwrap_or_else(|set| set)
+}
+
+/// The cap on the room kept for render targets, in MB (for the settings store).
+#[cfg(windows)]
+pub(crate) fn targets_room_mb() -> u64 {
+    targets_room_cap() >> 20
+}
+
+/// Changes the cap on the room kept for render targets, in MB (clamped to 8,192 as the variable is).
+#[cfg(windows)]
+pub(crate) fn set_targets_room_mb(mb: u64) {
+    TARGETS_ROOM_CAP.store(mb.min(8192) << 20, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Changes [`room_percent`] (clamped to 50 to 97 as the variable is).
+#[cfg(windows)]
+pub(crate) fn set_room_percent(percent: u64) {
+    ROOM_PERCENT.store(percent.clamp(50, 97), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture

@@ -25,6 +25,12 @@
 # -NoPrecompile  skip the step below
 # -OnlyPrecompile  do the step below and stop, without starting the game
 # -More        other settings, last word: -More @{ VICTORY_LOG = 'warn' }
+# -DryRun      print which settings come from the settings file and what wins, then stop (no game, no shaders)
+#
+# Settings saved by the in-game menu (F1) live in %LOCALAPPDATA%\victory\victory-settings.txt (or the file named by
+# $env:VICTORY_SETTINGS_FILE when this script starts), as KEY=value lines. At every start: this script's defaults,
+# then that file, then -More (last word). A line with an empty value removes that key. VICTORY_GAME_DIR,
+# VICTORY_CACHE_DIR and VICTORY_DATA_DIR are never taken from the file. Delete the file to go back to the defaults.
 #
 # Before the game starts, the game's shaders are translated ahead (victory.exe shaders <shaders.rpf>) whenever
 # that is needed: on the first start, after a new build of victory.exe, and after a change of a setting that
@@ -49,6 +55,7 @@ param(
     [switch]$NoHooks,
     [switch]$NoPrecompile,
     [switch]$OnlyPrecompile,
+    [switch]$DryRun,
     [hashtable]$More = @{}
 )
 $ErrorActionPreference = 'Stop'
@@ -72,6 +79,8 @@ if (-not $Cache) { $Cache = Join-Path $env:LOCALAPPDATA 'victory-scarlett\cache'
 if (-not $Data) { $Data = Join-Path $env:LOCALAPPDATA 'victory-scarlett\data' }
 New-Item -ItemType Directory -Force -Path $Cache, $Data | Out-Null
 
+# (The one exception: the file the menu saves to, if the caller named it.)
+$settingsOverride = $env:VICTORY_SETTINGS_FILE
 # Settings left in this window by an earlier start go: only what is below counts.
 Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 
@@ -193,8 +202,32 @@ if ($Console -eq 'series-s') {
     # Override with -More @{ VICTORY_CARD_ROOM_FOR_TARGETS_MB = '3072' }.
     $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768'
 }
+# What the in-game menu saved (crates\victory-gpu\src\settings.rs): over the defaults above, under -More.
+$settingsFile = if ($settingsOverride) { $settingsOverride } else { Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt' }
+$fromFile = [ordered]@{}
+if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
+    foreach ($line in Get-Content -LiteralPath $settingsFile) {
+        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $fromFile[$Matches[1]] = $Matches[2].Trim() }
+    }
+    foreach ($k in $fromFile.Keys) {
+        if ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_SETTINGS_FILE') { continue }
+        if ($fromFile[$k] -eq '') { $set.Remove($k) } else { $set[$k] = $fromFile[$k] }
+    }
+}
+$set.VICTORY_SETTINGS_FILE = $settingsFile
 foreach ($k in $More.Keys) { $set[$k] = [string]$More[$k] }
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
+if ($DryRun) {
+    Write-Host "Settings file: $settingsFile ($(if (Test-Path -LiteralPath $settingsFile -PathType Leaf) { "$($fromFile.Count) keys" } else { 'not there' }))"
+    foreach ($k in $fromFile.Keys) {
+        $wins = if ($More.Contains($k)) { '-More' } elseif ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR') { 'ignored (launcher key)' } elseif ($fromFile[$k] -eq '') { 'file (unset)' } else { 'file' }
+        Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
+    }
+    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK') {
+        Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
+    }
+    exit 0
+}
 
 # Shaders translated ahead, when needed: the mark holds what the translations depend on that this script knows of
 # (the build and the settings that change the translation). Separate marks for RT-off and RT-on let all launchers
