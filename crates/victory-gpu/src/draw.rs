@@ -1113,6 +1113,31 @@ fn named_need(group: &TableGroup, n: u32) -> Option<&[u32]> {
     Some(&named[..named.partition_point(|&k| k < n)])
 }
 
+/// Extends `selected` with half-view places for `slot`, deduplicates, and
+/// returns the minimum fresh table slot count needed to hold `group` and
+/// every selected/half place.
+fn fresh_table_len(max_dword: u32, selected: &mut Vec<u32>, half: &[(u8, u32)], slot: u8) -> u32 {
+    selected.extend(half.iter().filter(|&&(s, _)| s == slot).map(|&(_, at)| at / 8));
+    selected.sort_unstable();
+    selected.dedup();
+    (max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1
+}
+
+/// Joins `named_need` with any half-view places in `0..n` for `slot` so
+/// `VICTORY_TABLE_NAMED_ONLY` never skips building an unsigned twin.
+fn named_need_with_half(group: &TableGroup, n: u32, half: &[(u8, u32)], slot: u8) -> Option<Vec<u32>> {
+    let mut need = named_need(group, n)?.to_vec();
+    for &(s, at) in half {
+        if s == slot {
+            let k = at / 8;
+            if k < n && let Err(pos) = need.binary_search(&k) {
+                need.insert(pos, k);
+            }
+        }
+    }
+    Some(need)
+}
+
 fn bit(bits: &[u64], k: u32) -> bool {
     bits.get((k / 64) as usize).is_some_and(|w| w >> (k % 64) & 1 != 0)
 }
@@ -5084,9 +5109,7 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 })
                 .collect();
-            selected.sort_unstable();
-            selected.dedup();
-            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
+            let n = fresh_table_len(group.max_dword, &mut selected, &half, slot);
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
@@ -5120,8 +5143,12 @@ impl State {
                     && let Some(built) = known.built.as_mut()
                 {
                     let all: Vec<u32>;
-                    let need: &[u32] = match named_need(group, n) {
-                        Some(need) => need,
+                    let merged: Vec<u32>;
+                    let need: &[u32] = match named_need_with_half(group, n, &half, slot) {
+                        Some(need) => {
+                            merged = need;
+                            &merged
+                        }
                         None => {
                             all = (0..n).collect();
                             &all
@@ -5246,10 +5273,10 @@ impl State {
                 }
             }
             // (Fox T, `VICTORY_TABLE_NAMED_ONLY`) The slots made (as if, verify).
-            let built = match named_need(group, n) {
+            let built = match named_need_with_half(group, n, &half, slot) {
                 Some(need) if table_named_only() != 0 => {
                     let mut bits = vec![0u64; n.div_ceil(64) as usize];
-                    for &k in need {
+                    for &k in &need {
                         set_bit(&mut bits, k);
                     }
                     named_count(6, 1);
@@ -5283,10 +5310,12 @@ impl State {
                 }
             }
             let all: Vec<u32>;
-            let ks: &[u32] = match named_need(group, n) {
+            let merged: Vec<u32>;
+            let ks: &[u32] = match named_need_with_half(group, n, &half, slot) {
                 Some(need) if table_named_only() == 1 => {
                     named_count(0, u64::from(n) - need.len() as u64);
-                    need
+                    merged = need;
+                    &merged
                 }
                 _ => {
                     all = (0..n).collect();
@@ -6771,6 +6800,29 @@ mod tests {
         let mut bits = vec![0u64; 2];
         super::set_bit(&mut bits, 70);
         assert!(super::bit(&bits, 70) && !super::bit(&bits, 6));
+    }
+
+    #[test]
+    fn a_fresh_table_holds_the_half_views_past_its_range_starts() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let mut selected = vec![1u32];
+        let half = vec![(0u8, 40u32), (1u8, 64u32)];
+        // max_dword = 8 -> slot 1, while half place at slot 0 dword 40 is descriptor index 5 -> n = 6.
+        let n = super::fresh_table_len(8, &mut selected, &half, 0);
+        assert_eq!(n, 6);
+        assert_eq!(selected, vec![1, 5]);
+        let used = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        let plan = super::TablePlan::new(&[used], &[], Some(&[(0, 0)]));
+        assert_eq!(super::named_need_with_half(&plan.groups[0], n, &half, 0), Some(vec![0, 5]));
     }
 }
 

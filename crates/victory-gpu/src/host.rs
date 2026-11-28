@@ -436,6 +436,31 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Runs periodic sweep work off the submitting thread (`VICTORY_SWEEP_ASIDE`,
+/// default on unless `0`).
+fn sweep_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASIDE").is_none_or(|v| v != "0"))
+}
+
+fn run_sweep() {
+    #[cfg(feature = "diagnostics")]
+    crate::book::check();
+    crate::residency::refresh();
+    if crate::residency::pressured() {
+        trim_spare_chunks();
+    }
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pipeline::trim_library();
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+    crate::resource::let_go_idle();
+    // (Fox port C, `VICTORY_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
+    crate::list::let_go_idle_lists();
+    // (Fox port C) The housekeeping line, every five seconds.
+    crate::resource::housekeeping();
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -457,21 +482,36 @@ fn sweep() {
     {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
+    if sweep_aside() {
+        static WORKER: OnceLock<Option<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>>> = OnceLock::new();
+        let wake = WORKER.get_or_init(|| {
+            let signal = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let child = signal.clone();
+            std::thread::Builder::new()
+                .name("victory-sweep".into())
+                .spawn(move || {
+                    loop {
+                        let mut pending = child.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*pending {
+                            pending = child.1.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *pending = false;
+                        drop(pending);
+                        run_sweep();
+                    }
+                })
+                .ok()
+                .map(|_| signal)
+        });
+        if let Some(signal) = wake {
+            if let Ok(mut pending) = signal.0.try_lock() {
+                *pending = true;
+                signal.1.notify_one();
+            }
+            return;
+        }
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
-    // (Fox port C, `VICTORY_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
-    crate::list::let_go_idle_lists();
-    // (Fox port C) The housekeeping line, every five seconds.
-    crate::resource::housekeeping();
+    run_sweep();
 }
 
 /// (Fox V, `VICTORY_PAGE_MIGRATE`) Runs `f` with the host's queue under the
@@ -1360,15 +1400,15 @@ fn lazy_prelude() -> bool {
 }
 
 /// Call threshold above which [`HostList::reset`] replaces a long-lived
-/// `ID3D12CommandAllocator` (`VICTORY_ALLOCATOR_RENEW`, default 512 on
-/// `<= 32 GB` hosts, `0` disables).
+/// `ID3D12CommandAllocator` (`VICTORY_ALLOCATOR_RENEW`, default 65536
+/// cumulative recorded calls across resets on `<= 32 GB` hosts, `0` disables).
 fn allocator_renew() -> u32 {
     static LIMIT: OnceLock<u32> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ALLOCATOR_RENEW")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or_else(|| if crate::residency::limited_host_ram() { 512 } else { 0 })
+            .unwrap_or_else(|| if crate::residency::limited_host_ram() { 65_536 } else { 0 })
     })
 }
 
@@ -6800,7 +6840,7 @@ impl HostList {
             *d = Deferred::default();
             n
         };
-        let calls = self.recorded.swap(0, Ordering::Relaxed).max(steps);
+        let calls = self.recorded.fetch_add(steps, Ordering::Relaxed).saturating_add(steps);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6834,6 +6874,7 @@ impl HostList {
                 && let Ok(fresh) = h.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 && self.list.Reset(&fresh, None).is_ok()
             {
+                self.recorded.store(0, Ordering::Relaxed);
                 *alloc = fresh;
                 true
             } else {

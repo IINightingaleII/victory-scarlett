@@ -265,9 +265,45 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+pub(crate) fn parse_e5_stand_in(set: &str) -> u32 {
+    if set.trim().eq_ignore_ascii_case("r11g11b10") { 26 } else { 10 }
+}
+
+fn e5_stand_in_format() -> u32 {
+    static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FORMAT.get_or_init(|| {
+        let wanted = parse_e5_stand_in(&std::env::var("VICTORY_E5_TARGETS").unwrap_or_default());
+        #[cfg(windows)]
+        if wanted == 26
+            && let Some(host) = crate::host::host()
+        {
+            use windows::Win32::Graphics::Direct3D12::*;
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(26),
+                ..Default::default()
+            };
+            // SAFETY: a plain query into our own structure.
+            let asked = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            };
+            let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+            if asked.is_err() || support.Support1.0 & both != both {
+                tracing::info!("R11G11B10_FLOAT lacks render-target + typed-UAV support; keeping R16G16B16A16_FLOAT");
+                return 10;
+            }
+        }
+        wanted
+    })
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5_stand_in_format())];
+    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
@@ -275,7 +311,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -301,7 +337,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format
@@ -4253,6 +4289,14 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn e5_target_stand_in_parsing() {
+        assert_eq!(parse_e5_stand_in(""), 10);
+        assert_eq!(parse_e5_stand_in("r16g16b16a16"), 10);
+        assert_eq!(parse_e5_stand_in("r11g11b10"), 26);
+        assert_eq!(parse_e5_stand_in(" R11G11B10 "), 26);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

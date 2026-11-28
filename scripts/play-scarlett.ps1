@@ -74,14 +74,13 @@ $set = [ordered]@{
     VICTORY_CACHE_DIR = $Cache
     VICTORY_DATA_DIR  = $Data
 
-    # The standing set of this fork's runs (some names come from its older tree and are ignored here)
-    VICTORY_JOIN_COPIES = '1'; VICTORY_REFRESH_ONCE = '1'; VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_BACK_OWN_VIEW = '1'
-    VICTORY_WIDE_MERGE = '1'; VICTORY_MIRROR_FAST = '1'; VICTORY_FRAME_LOG = '1'; VICTORY_CARD_METER = '1'
-    VICTORY_PIPELINE_WAIT_MS = '500'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_QUEUE2 = '1'; VICTORY_INDIRECT_WINDOW = '1'
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_COPY_PLAIN = '1'; VICTORY_WIDE_TEXTURES = '1'; VICTORY_INDIRECT_GATHER = '1'
-    VICTORY_LATE_WAIT_LISTS = '1024'; VICTORY_CARD_FILLS_BATCH = '0'; VICTORY_GATHER_DISPATCH = '0'
+    # The standing set of this fork's runs (dead no-op switches removed)
+    VICTORY_JOIN_COPIES = '1'; VICTORY_REFRESH_ONCE = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+    VICTORY_WIDE_MERGE = '1'; VICTORY_FRAME_LOG = '1'; VICTORY_CARD_METER = '0'
+    VICTORY_PIPELINE_WAIT_MS = '500'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_INDIRECT_WINDOW = '1'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_WIDE_TEXTURES = '1'; VICTORY_LATE_WAIT_LISTS = '1024'
 
-    # cool_fox's launcher set, without Series S, VICTORY_THIN and the stand-in ambient light; the keep-busy loop off
+    # cool_fox's launcher set (without forcing Series S, VICTORY_THIN, or the keep-busy loop)
     VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_CARD_AWAKE = '0'; VICTORY_SHOW_AFTER = '1'
     VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'; VICTORY_CARD_BUFFERS_MIN_KB = '64'
@@ -94,8 +93,9 @@ $set = [ordered]@{
     VICTORY_MAP_LOCK_FINE = '1'; VICTORY_POOL_CAP = '1'
 
     # Draw set-up: table entries done earlier in a list are not done again; an aliased texture's copy follows its
-    # source's writes within a list (a stale read in the base)
+    # source's writes within a list (a stale read in the base); R9G9B9E5 stand-in targets read alpha = 1
     VICTORY_TABLE_MEMO = '1'; VICTORY_LIST_ALIAS_EXACT = '1'; VICTORY_LIST_HOLD = '1'
+    VICTORY_E5_ALPHA_ONE = '1'
 
     # Picture: the title's character bake waits up to 10 s for its textures (1.5 s by default), and a draw
     # waits up to 500 ms for a pipeline still being made (above) instead of being dropped after 20 ms
@@ -139,8 +139,9 @@ $set = [ordered]@{
     VICTORY_WHOLE_SECTIONS = '1'; VICTORY_WAVE_PAIRS_FIRST = '1'; VICTORY_LOOP_EXITS = '1'
 
     # Long-session RAM relief, submit-thread trims & PSO book (zero shader re-translation)
-    VICTORY_ALLOCATOR_RENEW = '512'; VICTORY_HEAP_PACK = '1'
+    VICTORY_ALLOCATOR_RENEW = '65536'; VICTORY_HEAP_PACK = '1'
     VICTORY_SEND_BY_RANGE = '1'; VICTORY_COPY_NO_READBACK = '1'; VICTORY_LOCK_SPLIT = '1'
+    VICTORY_SPANS_QUICK = '1'; VICTORY_SWEEP_ASIDE = '1'
     VICTORY_PIPELINE_BOOK = '1'
 
     # Remap & worker trims (F11 / Alt+Enter toggles borderless fullscreen for Independent Flip)
@@ -151,8 +152,16 @@ if ($Hooks -and -not $NoHooks) {
     # The memory hooks
     $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1'
 }
-if (-not $NoProbeRays -and -not $RayTracing) { $set.VICTORY_PROBE_RAYS = '1' }
-if ($RayTracing) { $set.VICTORY_BVH_BUILDER = '1' }
+if (-not $RayTracing) {
+    # Indirect bounce stand-in for dark interiors when RT is off (drops stale probe leftover hue by default)
+    $set.VICTORY_AMBIENT = '0.8'
+    $set.VICTORY_AMBIENT_AIR = '1.5'
+    if (-not $NoProbeRays) { $set.VICTORY_PROBE_RAYS = '1' }
+} else {
+    $set.VICTORY_BVH_BUILDER = '1'
+    # Cap BVH address arenas on card VRAM so 8 GB GPUs stay under DXGI budget (excess spills cleanly)
+    $set.VICTORY_MEMORY_CARD_MB = '1536'
+}
 if ($AutoStart) {
     $set.VICTORY_AUTO_INPUT = 'd>=15,rep(A,1,d<10),w3,d>=20,w1,rep(A,1,d>=35),w1.5,Down,w7,Down,w0.6,A,w1.5,A,w0.7,Down,w0.5,A,w0.7,Down,w0.5,A'
 }
@@ -160,9 +169,10 @@ foreach ($k in $More.Keys) { $set[$k] = [string]$More[$k] }
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 
 # Shaders translated ahead, when needed: the mark holds what the translations depend on that this script knows of
-# (the build and the settings that change the translation).
+# (the build and the settings that change the translation). Separate marks for RT-off and RT-on let all launchers
+# switch without re-scanning shaders.
 $rpf = Join-Path $Game 'shaders.rpf'
-$mark = Join-Path $Cache 'scarlett-shaders-ahead.txt'
+$mark = Join-Path $Cache $(if ($RayTracing) { 'scarlett-shaders-ahead-rt.txt' } else { 'scarlett-shaders-ahead.txt' })
 $built = Get-Item -LiteralPath $Victory
 $stamp = '{0}|{1}|{2}|probe={3}|rays={4}|whole={5}|pairs={6}|loopexits={7}' -f $built.Length, $built.LastWriteTimeUtc.Ticks, $Build, $set['VICTORY_PROBE_RAYS'], $set['VICTORY_BVH_BUILDER'], $set['VICTORY_WHOLE_SECTIONS'], $set['VICTORY_WAVE_PAIRS_FIRST'], $set['VICTORY_LOOP_EXITS']
 $have = if (Test-Path -LiteralPath $mark) { Get-Content -LiteralPath $mark -TotalCount 1 } else { '' }

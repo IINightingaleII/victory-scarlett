@@ -225,24 +225,122 @@ pub(crate) struct HostHeap {
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
-    placed: std::sync::Arc<Mutex<Spans>>,
+    placed: std::sync::Arc<PlacedSpans>,
+}
+
+/// Lock-free bounds around `Mutex<Spans>` (`VICTORY_SPANS_QUICK`, default on unless `0`)
+/// so [`next_start`] and [`first_viewed`] skip locking heaps whose tracked spans are
+/// empty or disjoint from the queried range.
+#[derive(Default)]
+pub(crate) struct PlacedSpans {
+    inner: Mutex<Spans>,
+    count: std::sync::atomic::AtomicUsize,
+    min_start: std::sync::atomic::AtomicU64,
+    max_start: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) struct PlacedSpansGuard<'a> {
+    owner: &'a PlacedSpans,
+    guard: std::sync::MutexGuard<'a, Spans>,
+    dirty: bool,
+}
+
+impl std::ops::Deref for PlacedSpansGuard<'_> {
+    type Target = Spans;
+    fn deref(&self) -> &Spans {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for PlacedSpansGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Spans {
+        self.dirty = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for PlacedSpansGuard<'_> {
+    fn drop(&mut self) {
+        if self.dirty {
+            self.owner.sync(&self.guard);
+        }
+    }
+}
+
+fn spans_quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
+}
+
+impl PlacedSpans {
+    pub(crate) fn lock(&self) -> PlacedSpansGuard<'_> {
+        PlacedSpansGuard {
+            owner: self,
+            guard: self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            dirty: false,
+        }
+    }
+
+    fn sync(&self, spans: &Spans) {
+        use std::sync::atomic::Ordering::Release;
+        let count = spans.by_start.len();
+        if count == 0 {
+            self.count.store(0, Release);
+            self.min_start.store(0, Release);
+            self.max_start.store(0, Release);
+        } else {
+            let min = spans.by_start.first_key_value().map_or(0, |(&k, _)| k);
+            let max = spans.by_start.last_key_value().map_or(0, |(&k, _)| k);
+            self.min_start.store(min, Release);
+            self.max_start.store(max, Release);
+            self.count.store(count, Release);
+        }
+    }
+
+    fn may_have_next_start(&self, start: u64, end: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let low = start.saturating_add(HEAD);
+        if low >= end {
+            return false;
+        }
+        let count = self.count.load(Acquire);
+        if count == 0 {
+            return false;
+        }
+        let min = self.min_start.load(Acquire);
+        let max = self.max_start.load(Acquire);
+        max >= low && min < end
+    }
+
+    fn may_have_start(&self, start: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let count = self.count.load(Acquire);
+        if count == 0 {
+            return false;
+        }
+        let min = self.min_start.load(Acquire);
+        let max = self.max_start.load(Acquire);
+        start >= min && start <= max
+    }
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
 /// texture code, which has no heap at hand ([`next_start`],
 /// [`first_viewed`]).
-static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec::new());
+static PLACED_SPANS: Mutex<Vec<std::sync::Weak<PlacedSpans>>> = Mutex::new(Vec::new());
 
 /// Where the next texture placed inside `[start, end)` starts, past the
 /// first bytes of the one at `start` ([`HEAD`]): what is there of the
 /// texture at `start` ends there, whatever its full size. `None`: no view
 /// in a slot shaders pick by index describes memory in that range.
 pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
+    let quick = spans_quick();
     let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
     heaps
         .iter()
         .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).next_start(start, end))
+        .filter(|spans| !quick || spans.may_have_next_start(start, end))
+        .filter_map(|spans| spans.lock().next_start(start, end))
         .min()
 }
 
@@ -250,11 +348,13 @@ pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
 /// over the slots shaders pick by index that hold one now. The title
 /// views a texture from the first level it holds. `None`: no such slot.
 pub(crate) fn first_viewed(start: u64) -> Option<u32> {
+    let quick = spans_quick();
     let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
     heaps
         .iter()
         .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).first_viewed(start))
+        .filter(|spans| !quick || spans.may_have_start(start))
+        .filter_map(|spans| spans.lock().first_viewed(start))
         .min()
 }
 
@@ -1906,7 +2006,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             placed: {
-                let spans = std::sync::Arc::<Mutex<Spans>>::default();
+                let spans = std::sync::Arc::<PlacedSpans>::default();
                 if !sampler {
                     PLACED_SPANS
                         .lock()
@@ -2212,7 +2312,7 @@ impl HostHeap {
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
         };
         slots.sort_unstable();
@@ -2237,7 +2337,7 @@ impl HostHeap {
             return 0;
         }
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         slots.sort_unstable();
@@ -2312,7 +2412,7 @@ impl HostHeap {
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
         };
         if slots.is_empty() {
@@ -2335,7 +2435,7 @@ impl HostHeap {
     fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
         };
         slots.sort_unstable();
@@ -2426,7 +2526,7 @@ impl HostHeap {
             return 0;
         }
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         slots.sort_unstable();
@@ -2468,7 +2568,7 @@ impl HostHeap {
             return 0;
         }
         let slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = self.placed.lock();
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         let mut remade = 0;
@@ -3067,7 +3167,7 @@ impl HostHeap {
         };
         let stale = {
             use std::sync::atomic::Ordering::Relaxed;
-            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut placed = self.placed.lock();
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
             });
@@ -6372,6 +6472,41 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    #[test]
+    fn placed_spans_quick_bounds_match_exact_queries() {
+        let placed = PlacedSpans::default();
+        let s = placed.lock();
+        assert!(s.next_start(0x1000, 0x1_0000).is_none());
+        drop(s);
+        assert!(!placed.may_have_start(0x5000));
+        assert!(!placed.may_have_next_start(0x1000, 0x1_0000));
+
+        {
+            let mut s = placed.lock();
+            assert!(s.note(1, 0x1_0000, 0x3_0000, true).is_empty());
+            s.shows(1, 2, 0x2_0000);
+            assert!(s.note(2, 0x2_0000, 0x4_0000, true).is_empty());
+            s.shows(2, 1, 0x3_0000);
+        }
+
+        assert!(placed.may_have_start(0x1_0000));
+        assert!(placed.may_have_start(0x2_0000));
+        assert!(!placed.may_have_start(0x0_5000));
+        assert!(!placed.may_have_start(0x3_0000));
+        assert!(!placed.may_have_next_start(0x1_0000, 0x1_1000));
+        assert!(placed.may_have_next_start(0x1_0000, 0x2_5000));
+        assert_eq!(placed.lock().next_start(0x1_0000, 0x2_5000), Some(0x2_0000));
+        assert_eq!(placed.lock().first_viewed(0x2_0000), Some(1));
+
+        {
+            let mut s = placed.lock();
+            s.forget(1);
+            s.forget(2);
+        }
+        assert!(!placed.may_have_start(0x1_0000));
+        assert!(!placed.may_have_next_start(0x1_0000, 0x3_0000));
     }
 
     #[test]
