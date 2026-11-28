@@ -5088,8 +5088,8 @@ impl Kin {
     fn kept(self, keep: u8) -> bool {
         match self {
             Kin::Same => true,
-            Kin::Moved | Kin::Sized => keep >= 1,
-            Kin::Other => keep >= 2,
+            Kin::Moved => keep >= 1,
+            Kin::Sized | Kin::Other => keep >= 2,
             Kin::None => false,
         }
     }
@@ -5130,7 +5130,7 @@ fn kin(old: &View, new: &View) -> Kin {
 /// Whether a slot that is written with a view of another texture goes on
 /// showing the one it shows until the new one is made and its upload has run
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
-/// texture; 1: one of the same kind in another place or size; 2: any of the
+/// texture; 1: one of the exact same description in another place; 2: any of the
 /// same dimension.
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
@@ -5918,7 +5918,7 @@ mod tests {
         assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::Other);
         assert_eq!(kin(&old, &view(texture, 98, 9, 0x2000_0000)), Kin::None);
         assert_eq!(kin(&old, &view(buffer, 98, 1, 0x2000_0000)), Kin::None);
-        for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
+        for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, false, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
         }
     }

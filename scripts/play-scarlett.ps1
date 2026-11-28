@@ -244,10 +244,10 @@ if ($AutoStart) {
     $set.VICTORY_AUTO_INPUT = 'd>=15,rep(A,1,d<10),w3,d>=20,w1,rep(A,1,d>=35),w1.5,Down,w7,Down,w0.6,A,w1.5,A,w0.7,Down,w0.5,A,w0.7,Down,w0.5,A'
 }
 if ($Console -eq 'series-s') {
-    # A/B in progress: reserve 768 MB (not the code's flat 3,072 MB default) for
-    # render targets so more of the 8 GB card stays available for streamed textures.
-    # Override with -More @{ VICTORY_CARD_ROOM_FOR_TARGETS_MB = '3072' }.
-    $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768'
+    # Series S + DLSS measured render-target/DLSS footprint is 1,516-1,818 MB; 768 MB under-reserved
+    # on 8 GB cards and triggered HEAP_TEXTURES_FULL stalls. Reserve 1536 MB by default.
+    # Override with -More @{ VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768' }.
+    $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536'
 }
 # What the in-game menu saved (crates\victory-gpu\src\settings.rs): over the defaults above, under -More.
 # (CONSOLE, RAY TRACING, DLSS MODE and SERIES S RENDER SIZE were already applied, above, so a flag can still win.)

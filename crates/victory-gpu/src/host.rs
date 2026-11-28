@@ -469,6 +469,15 @@ fn run_sweep() {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    sweep_every(1000);
+}
+
+/// Wakes the idle/room sweep earlier (at most every 200 ms) when VRAM fills up.
+pub(crate) fn nudge_sweep() {
+    sweep_every(200);
+}
+
+fn sweep_every(interval_ms: u64) {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -476,7 +485,7 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if now < last + interval_ms
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
