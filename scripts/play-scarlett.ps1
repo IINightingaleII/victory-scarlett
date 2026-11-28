@@ -5,7 +5,7 @@
 # -Game        your own dump: the folder with game_scarlett_master.exe (or that file itself).
 #              Remembered in game-folder.txt next to the repository's README, so later starts need no -Game.
 # -Console     series-x (default) or series-s: the console model the title sees (device type, memory).
-# -Build       diag (default: the build all measurements are of) or release
+# -Build       release (default: fastest CPU recording/submit, with VICTORY_FRAME_LOG=1) or diag
 # -Victory     another victory.exe than target\<Build>\victory.exe
 # -Cache       shader and pipeline caches (default: %LOCALAPPDATA%\victory-scarlett\cache). A first run fills them
 #              and is slow; faces can be missing in that first run and are right from the second.
@@ -15,6 +15,7 @@
 # -NoProbeRays the base's picture with ray tracing off: bushes, trees and palms glow violet. By default the
 #              title's light probes are activated and every ray misses, as with an empty ray-tracing
 #              structure (no cost measured); the first start after a change of this re-translates shaders.
+# -NoThin      disables VICTORY_THIN=1 (threaded command-list translation) for A/B debugging
 # -Hooks       with the memory hooks: faster, but they can show a few small textures with old contents for a
 #              moment. Off by default until that is fixed.
 # -NoPrecompile  skip the step below
@@ -30,7 +31,7 @@
 # Run it from a normal window, not as administrator.
 param(
     [string]$Game = '',
-    [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [ValidateSet('diag', 'release')][string]$Build = 'release',
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [string]$Victory = '',
     [string]$Cache = '',
@@ -39,6 +40,7 @@ param(
     [switch]$AutoStart,
     [switch]$NoProbeRays,
     [switch]$ProbeRays,
+    [switch]$NoThin,
     [switch]$Hooks,
     [switch]$NoHooks,
     [switch]$NoPrecompile,
@@ -57,9 +59,12 @@ $exe = Join-Path $Game 'game_scarlett_master.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "No game_scarlett_master.exe in $Game. -Game is the folder of your dump." }
 Set-Content -LiteralPath $remembered -Value $Game -Encoding utf8
 
-if (-not $Victory) { $Victory = Join-Path $root "target\$Build\victory.exe" }
+    if (-not $Victory) { $Victory = Join-Path $root "target\$Build\victory.exe" }
 Remove-Item -LiteralPath "$Victory.old" -Force -ErrorAction SilentlyContinue
 if (-not (Test-Path -LiteralPath $Victory -PathType Leaf)) {
+    if ($Build -eq 'release') {
+        throw "No $Victory. Build it first: cargo build --release -p victory --locked"
+    }
     throw "No $Victory. Build it first: cargo build --profile diag -p victory --features diagnostics --locked"
 }
 if (-not $Cache) { $Cache = Join-Path $env:LOCALAPPDATA 'victory-scarlett\cache' }
@@ -77,7 +82,7 @@ $set = [ordered]@{
     # The standing set of this fork's runs (dead no-op switches removed)
     VICTORY_JOIN_COPIES = '1'; VICTORY_REFRESH_ONCE = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_WIDE_MERGE = '1'; VICTORY_FRAME_LOG = '1'; VICTORY_CARD_METER = '0'
-    VICTORY_PIPELINE_WAIT_MS = '500'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_INDIRECT_WINDOW = '1'
+    VICTORY_PIPELINE_WAIT_MS = '25'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_INDIRECT_WINDOW = '1'
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_WIDE_TEXTURES = '1'; VICTORY_LATE_WAIT_LISTS = '1024'
 
     # cool_fox's launcher set (without forcing Series S, VICTORY_THIN, or the keep-busy loop)
@@ -152,6 +157,7 @@ if ($Hooks -and -not $NoHooks) {
     # The memory hooks
     $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1'
 }
+if (-not $NoThin) { $set.VICTORY_THIN = '1' }
 if (-not $RayTracing) {
     # Indirect bounce stand-in for dark interiors when RT is off (drops stale probe leftover hue by default)
     $set.VICTORY_AMBIENT = '0.8'
