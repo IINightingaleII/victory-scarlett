@@ -73,7 +73,39 @@ const DLSS_NOTE: &str = "SERIES S RENDERS 720P: THIS IS WHAT RUNS. NEEDS THE NVI
 const DLSS_NOTE_AS_QUALITY: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY. NEEDS THE NVIDIA FILES";
 
 /// The picture rows.
-pub(crate) static ITEMS: [Item; 4] = [
+pub(crate) static ITEMS: [Item; 6] = [
+    Item {
+        // Not a switch of the game: the launcher reads it (its `-Console`), and the game
+        // sets it at start to the console it runs as (apps/victory/src/run.rs).
+        var: "VICTORY_CONSOLE",
+        label: "CONSOLE",
+        values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")],
+        default: "series-s",
+        apply: Apply::Restart,
+        owner: Owner::Picture,
+        warnings: &[(
+            "series-x",
+            "SERIES X: THE GAME USES ITS OWN UPSCALER, SO DLSS STAYS OFF (SERIES S ONLY FOR NOW)",
+        )],
+        poke: None,
+        read: None,
+    },
+    Item {
+        // Not a switch of the game either: the launcher turns it into its `-RayTracing`
+        // (the game sets it at start from VICTORY_BVH_BUILDER, which that makes).
+        var: "VICTORY_RAY_TRACING",
+        label: "RAY TRACING",
+        values: &[("0", "OFF"), ("1", "ON")],
+        default: "0",
+        apply: Apply::Restart,
+        owner: Owner::Picture,
+        warnings: &[(
+            "1",
+            "BETTER LIGHT, MUCH SLOWER. THE SHADERS ARE TRANSLATED AGAIN AT THE NEXT START (MINUTES)",
+        )],
+        poke: None,
+        read: None,
+    },
     Item {
         var: "VICTORY_DLSS_MODE",
         label: "DLSS MODE",
@@ -155,8 +187,7 @@ mod tests {
 
     #[test]
     fn the_dlss_mode_row_says_the_game_keeps_720p() {
-        let row = &ITEMS[0];
-        assert_eq!(row.var, "VICTORY_DLSS_MODE");
+        let row = ITEMS.iter().find(|i| i.var == "VICTORY_DLSS_MODE").unwrap();
         for (value, _) in row.values.iter().filter(|(v, _)| *v != "off") {
             let note = row
                 .warnings
@@ -170,5 +201,22 @@ mod tests {
             // The menu shows three lines of its width less the "! ".
             assert!(note.len() <= 3 * 46, "{value}: too long");
         }
+    }
+}
+
+#[cfg(test)]
+mod launcher_rows {
+    use super::*;
+
+    #[test]
+    fn console_and_ray_tracing_rows_are_restart_rows_with_listed_defaults() {
+        for var in ["VICTORY_CONSOLE", "VICTORY_RAY_TRACING"] {
+            let row = ITEMS.iter().find(|i| i.var == var).unwrap();
+            assert_eq!(row.apply, Apply::Restart);
+            assert!(row.values.iter().any(|(v, _)| *v == row.default));
+        }
+        // Series S is the default console, as the menu's owner asked.
+        let console = ITEMS.iter().find(|i| i.var == "VICTORY_CONSOLE").unwrap();
+        assert_eq!(console.default, "series-s");
     }
 }

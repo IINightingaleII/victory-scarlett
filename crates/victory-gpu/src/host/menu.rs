@@ -4,7 +4,8 @@
 //!
 //! Keys: `F1` shows and hides it; `Up`/`Down` pick a row, `Left`/`Right`/`Enter` change its
 //! value (`Left` back, the others on, round the list), `Delete` or `Backspace` resets the row to
-//! the launcher's value, `Esc` closes. `F11` and `Insert` are not taken. The key-downs come from
+//! the launcher's value, `Esc` closes. The last line of the list, RESET ALL TO DEFAULT, resets
+//! every row with `Enter` pressed twice in a row (the first press only asks). `F11` and `Insert` are not taken. The key-downs come from
 //! our window's messages (`crate::shell::take_menu_keys`), and, until a message of them has ever
 //! come (a title that pumps no key messages), from polling, as the box's `Insert` does.
 //!
@@ -169,18 +170,23 @@ fn owner_name(owner: Owner) -> &'static str {
 enum Entry {
     Heading(Owner),
     Row(usize),
+    /// The line after the rows: every row back to the launcher's value.
+    ResetAll,
 }
 
 /// What is picked and the last thing said; no drawing in it.
 pub(super) struct State {
+    /// The row picked; one past the last is the reset-all line.
     at: usize,
+    /// Reset-all was asked once: the next `Enter` does it.
+    armed: bool,
     /// The note under the warning, and its colour.
     note: Option<Line>,
 }
 
 impl State {
     pub(super) const fn new() -> State {
-        State { at: 0, note: None }
+        State { at: 0, armed: false, note: None }
     }
 
     /// Acts on `key` (not [`Key::Toggle`] or [`Key::Close`]: the menu's own).
@@ -189,17 +195,63 @@ impl State {
         if n == 0 {
             return;
         }
+        // The rows and the reset-all line.
+        let lines = n + 1;
+        let on_reset_all = self.at == n;
         match key {
-            Key::Up => self.at = (self.at + n - 1) % n,
-            Key::Down => self.at = (self.at + 1) % n,
+            Key::Up => self.at = (self.at + lines - 1) % lines,
+            Key::Down => self.at = (self.at + 1) % lines,
+            Key::Left | Key::Right | Key::Enter if on_reset_all => self.reset_all(store),
             Key::Left => self.change(store, -1),
             Key::Right | Key::Enter => self.change(store, 1),
+            Key::Reset if on_reset_all => {}
             Key::Reset => self.reset(store),
             Key::Toggle | Key::Close => {}
+        }
+        // Anything but the second ask drops the first.
+        if !(on_reset_all && matches!(key, Key::Left | Key::Right | Key::Enter)) {
+            self.armed = false;
         }
         if matches!(key, Key::Up | Key::Down) {
             self.note = None;
         }
+    }
+
+    /// The first ask says what it does; the second resets every row ([`Store::set`] with the
+    /// empty value: the launcher's own value at the next start, a live row's default now).
+    fn reset_all(&mut self, store: &mut dyn Store) {
+        if !self.armed {
+            self.armed = true;
+            self.note = Some((
+                "PRESS ENTER AGAIN TO RESET EVERY ROW".to_owned(),
+                INK_WARN,
+            ));
+            return;
+        }
+        let mut restart_rows = 0;
+        let mut failed: Option<Error> = None;
+        for item in store.items() {
+            match store.set(item.var, "") {
+                Ok(Apply::Restart) => restart_rows += 1,
+                Ok(Apply::Live) => {}
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        let (text, ink) = match failed {
+            Some(Error::NoFile) => (
+                "RESET, NOT SAVED: NO FOLDER FOR THE SETTINGS FILE".to_owned(),
+                INK_WARN,
+            ),
+            Some(e) => (format!("RESET, NOT ALL SAVED: {e}"), INK_WARN),
+            None if restart_rows > 0 => (
+                format!("ALL RESET. {restart_rows} [R] ROWS TAKE EFFECT AT THE NEXT START"),
+                INK_GOOD,
+            ),
+            None => ("ALL RESET".to_owned(), INK_GOOD),
+        };
+        self.note = Some((fit(&sanitize(&text), COLUMNS as usize).trim_end().to_owned(), ink));
     }
 
     fn change(&mut self, store: &mut dyn Store, step: isize) {
@@ -254,8 +306,8 @@ impl State {
         out.push((
             format!(
                 "VICTORY SETTINGS  ROW {}/{}  [F1]",
-                (self.at + 1).min(items.len()),
-                items.len()
+                (self.at + 1).min(items.len() + 1),
+                items.len() + 1
             ),
             INK_HEAD,
         ));
@@ -280,10 +332,15 @@ impl State {
             }
             entries.push(Entry::Row(i));
         }
+        entries.push(Entry::ResetAll);
         let room = (PLAIN_LINES as usize).saturating_sub(FIXED_LINES).max(1);
         let picked = entries
             .iter()
-            .position(|e| matches!(e, Entry::Row(i) if *i == self.at))
+            .position(|e| match e {
+                Entry::Row(i) => *i == self.at,
+                Entry::ResetAll => self.at == items.len(),
+                Entry::Heading(_) => false,
+            })
             .unwrap_or(0);
         let start = picked
             .saturating_sub(room / 2)
@@ -292,6 +349,13 @@ impl State {
             match entry {
                 Entry::Heading(owner) => {
                     out.push((format!("-- {} --", owner_name(*owner)), INK_DIM))
+                }
+                Entry::ResetAll => {
+                    let picked = self.at == items.len();
+                    out.push((
+                        format!("{}RESET ALL TO DEFAULT", if picked { "> " } else { "  " }),
+                        if picked { INK_HEAD } else { INK_WHITE },
+                    ));
                 }
                 Entry::Row(i) => {
                     let item = &items[*i];
@@ -324,11 +388,17 @@ impl State {
             }
         }
         // The warning of the row picked, then the note.
-        let warning = items
-            .get(self.at)
-            .and_then(|item| store.warning(item.var, &store.get(item.var)))
-            .map(|w| wrap(&sanitize(w), columns - 2, WARNING_LINES))
-            .unwrap_or_default();
+        let warning = match items.get(self.at) {
+            Some(item) => store
+                .warning(item.var, &store.get(item.var))
+                .map(|w| wrap(&sanitize(w), columns - 2, WARNING_LINES))
+                .unwrap_or_default(),
+            None => wrap(
+                "ENTER TWICE: EVERY ROW BACK TO THE LAUNCHER VALUE",
+                columns - 2,
+                WARNING_LINES,
+            ),
+        };
         for k in 0..WARNING_LINES {
             out.push((
                 warning
@@ -418,6 +488,7 @@ impl Menu {
         if open {
             self.hold_until = None;
             self.state.note = None;
+            self.state.armed = false;
             // Held from the key-down on, not from the next frame.
             self.flag.store(true, Ordering::Relaxed);
         } else {
@@ -670,8 +741,9 @@ mod tests {
     fn up_and_down_wrap_and_left_right_enter_change_the_row_picked() {
         let mut store = Fake::new(&FAKE);
         let mut state = State::new();
+        // Up from the first row lands on the reset-all line, one past the last row.
         state.key(Key::Up, &mut store);
-        assert_eq!(state.at, 3);
+        assert_eq!(state.at, FAKE.len());
         state.key(Key::Down, &mut store);
         assert_eq!(state.at, 0);
         state.key(Key::Right, &mut store);
@@ -713,6 +785,54 @@ mod tests {
         );
         assert_eq!(store.get("VICTORY_T_RESTART"), "0");
         assert!(state.note.as_ref().unwrap().0.starts_with("RESET"));
+    }
+
+    #[test]
+    fn reset_all_asks_once_then_clears_every_row() {
+        let mut store = Fake::new(&FAKE);
+        let mut state = State::new();
+        // Some rows changed.
+        state.key(Key::Right, &mut store);
+        state.key(Key::Down, &mut store);
+        state.key(Key::Right, &mut store);
+        let before = store.calls.len();
+        // On the reset-all line: the first Enter only asks.
+        state.at = FAKE.len();
+        state.key(Key::Enter, &mut store);
+        assert_eq!(store.calls.len(), before, "the first Enter only asks");
+        assert!(state.note.as_ref().unwrap().0.contains("ENTER AGAIN"));
+        check_lines(&state.lines(&store));
+        // Moving away drops the ask: coming back asks again.
+        state.key(Key::Up, &mut store);
+        state.key(Key::Down, &mut store);
+        state.key(Key::Enter, &mut store);
+        assert_eq!(store.calls.len(), before);
+        // The second Enter in a row resets every row with the empty value.
+        state.key(Key::Enter, &mut store);
+        let reset: Vec<&str> = store.calls[before..].iter().map(|(v, x)| {
+            assert!(x.is_empty());
+            v.as_str()
+        }).collect();
+        assert_eq!(reset, FAKE.iter().map(|i| i.var).collect::<Vec<_>>());
+        assert_eq!(store.get("VICTORY_T_LIVE"), "3072");
+        assert_eq!(store.get("VICTORY_T_RESTART"), "0");
+        let (text, ink) = state.note.clone().unwrap();
+        assert!(text.starts_with("ALL RESET") && text.contains("2 [R]"), "{text}");
+        assert_eq!(ink, INK_GOOD);
+        // Delete on the line does nothing.
+        let n = store.calls.len();
+        state.key(Key::Reset, &mut store);
+        assert_eq!(store.calls.len(), n);
+        // The line is drawn, picked, with its warning.
+        let lines = state.lines(&store);
+        check_lines(&lines);
+        assert!(lines.iter().any(|(t, _)| t == "> RESET ALL TO DEFAULT"));
+        assert!(lines.iter().any(|(t, _)| t.starts_with("! ENTER TWICE")));
+        // A file that cannot be written says so.
+        store.fail = Fail::Io;
+        state.key(Key::Enter, &mut store);
+        state.key(Key::Enter, &mut store);
+        assert!(state.note.as_ref().unwrap().0.contains("NOT ALL SAVED"));
     }
 
     #[test]
@@ -824,11 +944,23 @@ mod tests {
             assert_eq!(lines.len(), PLAY_ROOM_AND_FIXED, "step {step}");
             let marked: Vec<&Line> = lines.iter().filter(|(t, _)| t.starts_with("> ")).collect();
             assert_eq!(marked.len(), 1, "step {step}: the pick is in view");
-            assert!(marked[0].0.contains(&format!("ROW NUMBER {}", state.at)));
+            if state.at < 40 {
+                assert!(marked[0].0.contains(&format!("ROW NUMBER {}", state.at)));
+            } else {
+                assert_eq!(marked[0].0, "> RESET ALL TO DEFAULT");
+            }
             state.key(Key::Down, &mut store);
         }
-        // Up from the top goes to the last row.
+        // Up from the top goes to the reset-all line, and once more to the last row.
         let mut state = State::new();
+        state.key(Key::Up, &mut store);
+        assert_eq!(state.at, 40);
+        assert!(
+            state
+                .lines(&store)
+                .iter()
+                .any(|(t, _)| t == "> RESET ALL TO DEFAULT")
+        );
         state.key(Key::Up, &mut store);
         assert_eq!(state.at, 39);
         assert!(
@@ -847,8 +979,8 @@ mod tests {
         // The real rows, read only (nothing is set).
         let store = Real;
         assert!(!settings::items().is_empty());
-        for at in 0..settings::items().len() {
-            let state = State { at, note: None };
+        for at in 0..=settings::items().len() {
+            let state = State { at, armed: false, note: None };
             check_lines(&state.lines(&store));
             for item in settings::items() {
                 for (_, label) in item.values {

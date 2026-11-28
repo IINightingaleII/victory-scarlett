@@ -53,6 +53,23 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // The F1 menu's CONSOLE and RAY TRACING rows (crates/victory-gpu/src/picture_items.rs) show
+    // what this run is, whatever the launcher or the settings file said: the console it was
+    // started as, and ray tracing when the title's structure builder is on.
+    // SAFETY: nothing else runs yet.
+    unsafe {
+        std::env::set_var(
+            "VICTORY_CONSOLE",
+            match console {
+                Console::SeriesS => "series-s",
+                Console::SeriesX => "series-x",
+            },
+        );
+        std::env::set_var(
+            "VICTORY_RAY_TRACING",
+            if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "1" } else { "0" },
+        );
+    }
     // DLSS Super Resolution (`VICTORY_DLSS_MODE`, off by default): Streamline
     // is loaded before the host GPU and the title's imports, and fails soft.
     // Series S only: there the title upscales through its FidelityFX, whose
