@@ -97,3 +97,27 @@ over its defaults at every start. The DLSS mode needs a restart because Streamli
 exists. A saved DLSS mode works without `-DLSS`: the NVIDIA files are looked for in `nvidia-sdk\` of the
 current folder, then of the repository `victory.exe` sits in (`target\diag\victory.exe`). There is no render
 size row: without the image patch the title keeps its own render size on Series S.
+## Series S render size from the DLSS mode (opt-in, for testing)
+
+F1, PICTURE: set SERIES S RENDER SIZE to FROM DLSS MODE [R] (saved as `VICTORY_DLSS_SIZE=dlss`; the launcher
+passes saved keys on, nothing else is needed), keep a DLSS MODE other than off, restart. The title then renders at
+the DLSS mode's share of its 1920x1080 output: DLAA 1920x1080, quality 1280x720 (the game's own: nothing patched),
+balanced 1113x626, performance 960x540. Ultra performance is held at 960x540: nothing below 540p is made.
+
+It is applied only when every one of these holds; otherwise the stock image runs and the log says why
+(`DLSS: Series S render size from the DLSS mode not applied, ...`):
+
+- Series S, and Streamline loaded with DLSS at start (the title's own FidelityFX below 720p divides by zero:
+  0xc0000094 at the start, seen in the VIctory-NVIDIA fork);
+- the executable is the retail build `b99f876b...` (BLAKE3 of the whole file) and each patched place matches the
+  BLAKE3 hash of its stock bytes (nothing is written if one differs). Only hashes are in the repository;
+- the patched copy is written to the cache folder (`%LOCALAPPDATA%\victory-scarlett\cache\images\series-s-<mode>`),
+  one per mode, never to the repository.
+
+While it is applied, DLSS TAKES THE UPSCALE stays on (the menu and `VICTORY_DLSS_ACTIVE=0` cannot pause it), the
+title's own upscaler context is always made at the size its shipping FSR4 accepts, and an upscaling DLSS does not
+take (DLSS given up, a texture missing) is skipped: the picture keeps the last upscaled frame rather than handing
+the title's FidelityFX a size it cannot take.
+
+Ported from trustno1-coder's VIctory-NVIDIA fork (`native_1440p.rs`, `prepare_upscaler`, 63b902f), which has it from
+DexNom's fork (DexNom/VIctory, `prepare_fsr_4k`), GPL-3.0-or-later: `apps/victory/src/series_s_size.rs`.

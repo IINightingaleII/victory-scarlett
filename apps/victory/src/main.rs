@@ -8,6 +8,7 @@ mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod series_s_size;
 mod shader;
 mod translate;
 #[cfg(windows)]

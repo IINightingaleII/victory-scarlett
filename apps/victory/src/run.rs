@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::{Console, Unimplemented};
+use crate::{Console, Unimplemented, series_s_size};
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -81,6 +81,8 @@ pub fn run(
             println!("upscaling      DLSS off: {why}");
         })
         .ok();
+    // The DLSS mode when Streamline loaded with it (the render size patch needs it).
+    let mut dlss_on = None;
     if let Some(dlss_asked) = &dlss_asked
         && let Some(mode) = dlss_asked.mode
     {
@@ -91,6 +93,9 @@ pub fn run(
                 false
             }
         };
+        if on {
+            dlss_on = Some(mode);
+        }
         println!(
             "upscaling      DLSS {} ({}){}",
             if on { "on" } else { "asked, not available" },
@@ -105,14 +110,43 @@ pub fn run(
         );
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    // Opt-in (`VICTORY_DLSS_SIZE=dlss`): the Series S scene at the DLSS mode's size, patched
+    // into a copy of the image kept in a cache folder of its own per mode; anything amiss
+    // leaves the stock image (`series_s_size`).
+    let mut images = cfg.cache_subdir("images")?;
+    if series_s_size::asked() {
+        let refuse = |why: &str| {
+            println!("render size    stock 1280x720: {why}");
+            victory_hle::streamline::scene_patch_refused(why);
+        };
+        match series_s_size::choose(matches!(console, Console::SeriesS), dlss_on) {
+            Err(why) => refuse(why),
+            Ok(mode) => match series_s_size::prepare(&mut prepared, hash.as_str(), mode) {
+                Ok(()) => {
+                    let render = mode.render_size(series_s_size::OUTPUT);
+                    println!(
+                        "render size    {}x{} for DLSS {} (VICTORY_DLSS_SIZE=dlss)",
+                        render[0],
+                        render[1],
+                        mode.name()
+                    );
+                    victory_hle::streamline::set_scene_patched(mode, render, series_s_size::OUTPUT);
+                    images = cfg.cache_subdir(&format!("images/series-s-{}", mode.name()))?;
+                }
+                Err(e) => {
+                    // Nothing was written: every place is checked first.
+                    refuse(&format!("{e:#}"));
+                }
+            },
+        }
+    }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes

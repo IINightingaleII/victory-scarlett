@@ -39,7 +39,7 @@ pub use plan::Mode;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -721,14 +721,53 @@ fn active_flag() -> &'static AtomicBool {
 /// The next evaluation starts DLSS's history afresh (it was paused, the title's own ran).
 static RESET_NEXT: AtomicBool = AtomicBool::new(false);
 
-/// Whether DLSS takes the title's upscalings (see [`set_active`]).
+/// Whether DLSS takes the title's upscalings (see [`set_active`]). Always, while the scene is
+/// patched to a DLSS mode's size ([`scene_patched`]).
 pub fn active() -> bool {
-    active_flag().load(Relaxed)
+    scene_patched() || active_flag().load(Relaxed)
+}
+
+/// The DLSS mode the title's image was patched to render at (the app's `series_s_size`,
+/// `VICTORY_DLSS_SIZE=dlss`), as `Mode::ffx_mode() + 1`; 0: the title's own size.
+static SCENE_PATCH: AtomicU8 = AtomicU8::new(0);
+
+/// The app patched the title's image to render at `mode`'s size (before the title runs).
+/// From then on DLSS cannot be paused, and an upscaling DLSS does not take is skipped, never
+/// handed to the title's own FidelityFX (below 720p it divides by zero).
+pub fn set_scene_patched(mode: plan::Mode, render: [u32; 2], output: [u32; 2]) {
+    SCENE_PATCH.store(mode.ffx_mode() + 1, Relaxed);
+    tracing::info!(
+        mode = mode.name(),
+        ?render,
+        ?output,
+        "DLSS: Series S render size from the DLSS mode (VICTORY_DLSS_SIZE=dlss): the title's image is patched; DLSS stays on for the run, and an upscaling it does not take is skipped, not given to the title's FidelityFX"
+    );
+}
+
+/// The render size was asked from the DLSS mode, but the image stays stock: why.
+pub fn scene_patch_refused(why: &str) {
+    tracing::warn!("DLSS: Series S render size from the DLSS mode not applied, the game's own 1280x720 runs: {why}");
+}
+
+/// A pause refused: the scene is patched to a size only DLSS upscales.
+fn stays_on(on: bool, patched: bool) -> bool {
+    !on && patched
+}
+
+/// Whether the title's image renders at a DLSS mode's size ([`set_scene_patched`]).
+pub fn scene_patched() -> bool {
+    SCENE_PATCH.load(Relaxed) != 0
 }
 
 /// DLSS on or off while the title runs. Back on, the first frame resets DLSS's history, which
 /// is a few frames old by then. No effect when no DLSS mode was set at start.
 pub fn set_active(on: bool) {
+    if stays_on(on, scene_patched()) {
+        tracing::warn!(
+            "DLSS: stays on: the Series S render size follows the DLSS mode (VICTORY_DLSS_SIZE=dlss), which the title's own FidelityFX cannot upscale"
+        );
+        return;
+    }
     if active_flag().swap(on, Relaxed) != on {
         if on {
             RESET_NEXT.store(true, Relaxed);
@@ -1111,6 +1150,14 @@ pub(crate) fn overlay_line() -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_the_scene_patched_dlss_cannot_be_paused() {
+        assert!(stays_on(false, true));
+        assert!(!stays_on(true, true));
+        assert!(!stays_on(false, false));
+        assert!(!scene_patched(), "off unless the app patched the image");
+    }
 
     #[test]
     fn the_default_folder_is_found_under_any_root_that_has_it() {

@@ -70,10 +70,11 @@ fn read_overlay() -> String {
 }
 
 const DLSS_NOTE: &str = "SERIES S RENDERS 720P: THIS IS WHAT RUNS. NEEDS THE NVIDIA FILES";
-const DLSS_NOTE_AS_QUALITY: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY. NEEDS THE NVIDIA FILES";
+const DLSS_NOTE_AS_QUALITY: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY, UNLESS SERIES S RENDER SIZE IS FROM DLSS MODE. NEEDS THE NVIDIA FILES";
+const DLSS_NOTE_ULTRA: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY. WITH SERIES S RENDER SIZE FROM DLSS MODE: 540P, AS PERFORMANCE. NEEDS THE NVIDIA FILES";
 
 /// The picture rows.
-pub(crate) static ITEMS: [Item; 6] = [
+pub(crate) static ITEMS: [Item; 7] = [
     Item {
         // Not a switch of the game: the launcher reads it (its `-Console`), and the game
         // sets it at start to the console it runs as (apps/victory/src/run.rs).
@@ -125,8 +126,23 @@ pub(crate) static ITEMS: [Item; 6] = [
             ("quality", DLSS_NOTE),
             ("balanced", DLSS_NOTE_AS_QUALITY),
             ("performance", DLSS_NOTE_AS_QUALITY),
-            ("ultraperformance", DLSS_NOTE_AS_QUALITY),
+            ("ultraperformance", DLSS_NOTE_ULTRA),
         ],
+        poke: None,
+        read: None,
+    },
+    Item {
+        // Read by the app before the title is mapped (apps/victory/src/series_s_size.rs).
+        var: "VICTORY_DLSS_SIZE",
+        label: "SERIES S RENDER SIZE",
+        values: &[("game", "GAME 720P"), ("dlss", "FROM DLSS MODE")],
+        default: "game",
+        apply: Apply::Restart,
+        owner: Owner::Picture,
+        warnings: &[(
+            "dlss",
+            "TEST: DLAA 1080P, QUALITY 720P, BALANCED 626P, PERFORMANCE 540P (ULTRA: 540P). ONLY WITH DLSS ON. DLSS CANNOT BE PAUSED THEN",
+        )],
         poke: None,
         read: None,
     },
@@ -159,7 +175,7 @@ pub(crate) static ITEMS: [Item; 6] = [
         warnings: &[
             (
                 "1",
-                "NEEDS A DLSS MODE SET AT START (RESTART). OFF HANDS THE UPSCALE BACK TO THE GAME FSR",
+                "NEEDS A DLSS MODE SET AT START. OFF: GAME FSR. STAYS ON WHILE SERIES S RENDER SIZE IS FROM DLSS MODE",
             ),
             (
                 "0",
@@ -216,6 +232,8 @@ mod launcher_rows {
             assert!(row.values.iter().any(|(v, _)| *v == row.default));
         }
         // Series S is the default console, as the menu's owner asked.
+        let size = ITEMS.iter().find(|i| i.var == "VICTORY_DLSS_SIZE").unwrap();
+        assert_eq!((size.apply, size.default), (Apply::Restart, "game"), "opt-in, at start");
         let console = ITEMS.iter().find(|i| i.var == "VICTORY_CONSOLE").unwrap();
         assert_eq!(console.default, "series-s");
     }

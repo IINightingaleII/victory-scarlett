@@ -235,7 +235,9 @@ extern "C" fn ffxCreateContext(
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling()
+    // (Always with the render size patched to the DLSS mode's: the title's own context could
+    // not be made at that size.)
+    let shipping = (streamline::upscaling() || streamline::scene_patched())
         .then(|| shipping_sizes(asked.max_render, asked.max_output))
         .flatten();
     let clamped = shipping.is_some();
@@ -354,7 +356,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
-        Taken::No(why) if created.clamped => {
+        // With the render size patched to the DLSS mode's, the title's own FidelityFX never
+        // gets an upscaling (below 720p it divides by zero): none runs this frame.
+        Taken::No(why) if created.clamped || streamline::scene_patched() => {
             // The title's FidelityFX on a context made for 1080p at the
             // output size asked would read past its tables: no upscaling
             // this frame (the output keeps the last one) rather than that.
