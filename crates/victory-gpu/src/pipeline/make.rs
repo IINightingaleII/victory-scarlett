@@ -707,6 +707,12 @@ static MADE_RECENT: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 
+/// [`FAILED`] (the diagnostics overlay).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn failed() -> u64 {
+    FAILED.load(Ordering::Relaxed)
+}
+
 /// (Fox P, diagnostics) Pipelines whose draws or dispatches were dropped,
 /// followed by [`report`] until they are made and drop nothing.
 #[cfg(feature = "diagnostics")]

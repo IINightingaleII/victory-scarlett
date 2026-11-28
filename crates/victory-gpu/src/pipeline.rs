@@ -499,6 +499,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipeline creations that ended without a pipeline, since the start.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn failed() -> u64 {
+    make::failed()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

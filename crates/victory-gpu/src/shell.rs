@@ -236,6 +236,25 @@ static ICONS: Mutex<Vec<(usize, [usize; 2])>> = Mutex::new(Vec::new());
 /// into borderless fullscreen (`F11` / `Alt+Enter`).
 static FULLSCREEN: Mutex<Vec<(usize, isize, isize, RECT)>> = Mutex::new(Vec::new());
 
+/// `Insert` presses our window procedures saw since the last
+/// [`take_overlay_presses`]: they show and hide the diagnostics overlay
+/// (`host::panel`). Counted, never consumed: the title still gets the key.
+static OVERLAY_PRESSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Counts a first `Insert` key-down (not an auto-repeat) for the overlay.
+fn note_overlay_key(message: u32, wparam: usize, lparam: isize) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_INSERT;
+    const REPEAT: isize = 1 << 30;
+    if message == WM_KEYDOWN && wparam == VK_INSERT as usize && lparam & REPEAT == 0 {
+        OVERLAY_PRESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The `Insert` presses counted since the last call.
+pub fn take_overlay_presses() -> u32 {
+    OVERLAY_PRESSES.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn fullscreen_key_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULLSCREEN_KEY").is_none_or(|v| v != "0"))
@@ -255,8 +274,12 @@ fn is_fullscreen_shortcut(message: u32, wparam: usize, lparam: isize) -> bool {
 /// Toggles borderless monitor-sized fullscreen on `F11` or `Alt+Enter`
 /// (`VICTORY_FULLSCREEN_KEY`, default ON unless `0`), returning `true` when the
 /// keystroke was consumed. Restores the prior style and rectangle on the next
-/// press.
+/// press. Also notes `Insert` for the overlay ([`take_overlay_presses`])
+/// without consuming it.
 pub fn maybe_toggle_fullscreen(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> bool {
+    // (Both window procedures pass every message here: the overlay's key is
+    // noted on the way, and left to the title.)
+    note_overlay_key(message, wparam, lparam);
     if hwnd == 0 || !fullscreen_key_on() || !is_fullscreen_shortcut(message, wparam, lparam) {
         return false;
     }
@@ -546,6 +569,18 @@ fn icon_from_bgra(width: i32, height: i32, pixels: &[u8]) -> windows::core::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_is_noted_for_the_overlay_and_left_to_the_title() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_INSERT;
+        let _ = take_overlay_presses();
+        // Not consumed: no window, so nothing toggles; the press is counted.
+        assert!(!maybe_toggle_fullscreen(0, WM_KEYDOWN, VK_INSERT as usize, 0));
+        note_overlay_key(WM_KEYDOWN, VK_INSERT as usize, 1 << 30);
+        note_overlay_key(WM_SYSKEYDOWN, VK_INSERT as usize, 0);
+        assert_eq!(take_overlay_presses(), 1);
+        assert_eq!(take_overlay_presses(), 0);
+    }
 
     #[test]
     fn the_caption_says_frame_rate_and_time_per_frame() {
