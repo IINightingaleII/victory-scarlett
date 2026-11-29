@@ -21,10 +21,11 @@
 # -NoProbeRays the base's picture with ray tracing off: bushes, trees and palms glow violet. By default the
 #              title's light probes are activated and every ray misses, as with an empty ray-tracing
 #              structure (no cost measured); the first start after a change of this re-translates shaders.
-# -Hooks       with the memory hooks: faster, but they can show a few small textures with old contents for a
-#              moment. Off by default until that is fixed.
+# -Hooks       with the memory hooks (GPU_ONLY + KNOWN_WRITES): faster on textures too, but can show a few
+#              small textures with old contents for a moment.
 # -KnownWrites enable VICTORY_KNOWN_WRITES=1 for buffer copies only (cuts guards lock contention without
-#              touching texture refreshes). Off by default.
+#              touching texture refreshes). On by default.
+# -NoHooks     disable all memory hooks (both VICTORY_KNOWN_WRITES and VICTORY_GPU_ONLY).
 # -NoPrecompile  skip the step below
 # -OnlyPrecompile  do the step below and stop, without starting the game
 # -More        other settings, last word: -More @{ VICTORY_LOG = 'warn' }
@@ -251,12 +252,14 @@ $set = [ordered]@{
     VICTORY_DSTORAGE_WORKERS = 'physical'; VICTORY_KEEP_FREED = '0'
     VICTORY_BUFFERS_AHEAD = '0'; VICTORY_ALIAS_TARGETS = '0'
 }
-if ($Hooks -and -not $NoHooks) {
-    # The memory hooks
-    $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1'
-} elseif ($KnownWrites -and -not $NoHooks) {
-    # Buffer-copy write-filter hook only (leaves texture refreshes unchanged)
-    $set.VICTORY_KNOWN_WRITES = '1'
+if (-not $NoHooks) {
+    if ($Hooks) {
+        # The memory hooks (buffers + GPU-only textures)
+        $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1'
+    } else {
+        # Default: buffer-copy write-filter hook only (leaves texture refreshes unchanged)
+        $set.VICTORY_KNOWN_WRITES = '1'
+    }
 }
 if (-not $RayTracing) {
     # Indirect bounce stand-in for dark interiors when RT is off (drops stale probe leftover hue by default)
