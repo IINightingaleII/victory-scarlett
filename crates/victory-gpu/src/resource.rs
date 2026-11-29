@@ -1641,6 +1641,51 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: a
+/// UAV-only texture (no render-target or depth flag) whose texels take
+/// `most` bytes or fewer.
+///
+/// A texture accessed solely by descriptor-heap index from shaders (both
+/// written and read via view-heap handles) may never be bound directly by a
+/// command list, leaving its slot waiting on a null view. Limiting this to
+/// small UAV textures captures indirection tables without eagerly
+/// duplicating large UAV surfaces.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` sets
+/// the maximum texel byte size (`1024` KiB by default; `0` disables).
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
@@ -4436,6 +4481,29 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let indirection = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&indirection, MIB));
+        assert!(!made_with_view(&indirection, 0));
+        // 256 * 256 * 2 bytes + 1/3 mip chain is ~174.8 KiB.
+        assert!(!made_with_view(&indirection, 170 << 10));
+        assert!(made_with_view(&indirection, 175 << 10));
+        // Targets, depth textures, target+UAV, title-filled textures, and buffers wait.
+        for flags in [0x0, 0x1, 0x2, 0x5] {
+            assert!(!made_with_view(&with(texture(256, 256, 57, 6), flags), MIB), "flags {flags:#x}");
+        }
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        // Full-screen half-float UAV waits at 1 MiB limit.
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        // Block-compressed (BC1 1024x1024 is 512 KiB).
+        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
+        assert!(!made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), (512 << 10) - 1));
     }
 
     fn heap(size: u64) -> This {
