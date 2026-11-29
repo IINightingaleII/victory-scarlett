@@ -1708,43 +1708,44 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    fn run_one(local: &Mutex<std::collections::VecDeque<Job>>, left: &(Mutex<usize>, std::sync::Condvar)) -> bool {
+        let Some(job) = local.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+            return false;
+        };
+        job();
+        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        if *n == 0 {
+            left.1.notify_all();
+        }
+        true
+    }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let jobs_len_for_wake = jobs.len() - 1;
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let count = jobs.len();
+    let local = Arc::new(Mutex::new(std::collections::VecDeque::from(jobs)));
+    let left = Arc::new((Mutex::new(count), std::sync::Condvar::new()));
+    let helpers = (count - 1).min(wide_threads());
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
-            let left = left.clone();
+        for _ in 0..helpers {
+            let (local, left) = (local.clone(), left.clone());
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
+                while run_one(&local, &left) {}
             }));
         }
     }
     // (Coder W, `VICTORY_CARD_LISTS`; foxhound 8c1fa5d) One helper per job beyond this thread's
-    // first; a helper busy meanwhile looks at the queue before it sleeps, and this thread takes
-    // what nobody took.
-    if card_lists() && jobs_len_for_wake < wide_threads() {
-        (0..jobs_len_for_wake).for_each(|_| workers.more.notify_one());
+    // first; the caller only drains its own `local` queue so a nested `wide` / `wide_each` call
+    // (e.g. `Shadow::copy_stale` -> `Shadow::take_all`) can never steal an outer job from the
+    // global queue and self-deadlock on a lock held by the outer frame (such as `Shadow::copied`).
+    if card_lists() && helpers < wide_threads() {
+        (0..helpers).for_each(|_| workers.more.notify_one());
     } else {
         workers.more.notify_all();
     }
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
-            None => break,
-        }
-    }
+    while run_one(&local, &left) {}
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
@@ -1980,8 +1981,8 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
-    use std::sync::Arc;
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_each};
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Every job runs once, however many there are, and `wide` returns
@@ -2058,6 +2059,60 @@ mod wide_tests {
         scans.push((0, 0, 0, 0, 0));
         wanted.push(Vec::new());
         assert_eq!(find_pieces(scans), wanted);
+    }
+
+    /// A nested `wide_each` called while holding a shared lock (mirroring
+    /// `Shadow::copy_stale` -> `Shadow::take_all`) must never steal an outer
+    /// job from another `wide` batch and self-deadlock.
+    #[test]
+    fn nested_wide_each_does_not_steal_outer_jobs_and_deadlock() {
+        const ROUNDS: usize = 20;
+        const OUTER: usize = 64;
+        const INNER: usize = 16;
+
+        let shared_lock = Arc::new(Mutex::new(0usize));
+        let inner_count = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..ROUNDS {
+            let lock_outer = shared_lock.clone();
+            let inner_outer = inner_count.clone();
+            wide_each(OUTER, move |_| {
+                let mut guard = lock_outer.lock().unwrap();
+                *guard += 1;
+                let inner = inner_outer.clone();
+                wide_each(INNER, move |_| {
+                    inner.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+        }
+
+        assert_eq!(*shared_lock.lock().unwrap(), ROUNDS * OUTER);
+        assert_eq!(inner_count.load(Ordering::Relaxed), ROUNDS * OUTER * INNER);
+    }
+
+    /// `wide_each` handles zero, one, and many items cleanly.
+    #[test]
+    fn wide_each_runs_empty_single_and_many() {
+        let zero = Arc::new(AtomicUsize::new(0));
+        let zero_clone = zero.clone();
+        wide_each(0, move |_| {
+            zero_clone.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(zero.load(Ordering::Relaxed), 0);
+
+        let one = Arc::new(AtomicUsize::new(0));
+        let one_clone = one.clone();
+        wide_each(1, move |i| {
+            one_clone.fetch_add(i + 1, Ordering::Relaxed);
+        });
+        assert_eq!(one.load(Ordering::Relaxed), 1);
+
+        let sum = Arc::new(AtomicUsize::new(0));
+        let sum_clone = sum.clone();
+        wide_each(32, move |i| {
+            sum_clone.fetch_add(i + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), (32 * 33) / 2);
     }
 }
 
