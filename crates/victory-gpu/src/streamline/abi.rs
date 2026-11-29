@@ -108,19 +108,42 @@ pub const DLSS_OPTIMAL_SETTINGS: StructType = guid(
     0x4df7,
     [0xb5, 0x04, 0x8b, 0x69, 0xd8, 0xaa, 0x6b, 0x76],
 );
+pub const DLSSG_OPTIONS: StructType = guid(
+    0xfac5_f1cb,
+    0x2dfd,
+    0x4f36,
+    [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5],
+);
+pub const DLSSG_STATE: StructType = guid(
+    0xcc8a_c8e1,
+    0xa179,
+    0x44f5,
+    [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61],
+);
+pub const REFLEX_OPTIONS: StructType = guid(
+    0xf03a_f81a,
+    0x6d0b,
+    0x4902,
+    [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34],
+);
 
 /// `sl::kSDKVersion` of the headers mirrored here (2.14.16).
 pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 
 // Features (`sl::Feature`).
 pub const FEATURE_DLSS: u32 = 0;
+pub const FEATURE_REFLEX: u32 = 3;
+pub const FEATURE_PCL: u32 = 4;
+pub const FEATURE_DLSS_G: u32 = 1000;
 
 // Buffer types (`sl::BufferType`).
 pub const BUFFER_DEPTH: u32 = 0;
 pub const BUFFER_MOTION_VECTORS: u32 = 1;
+pub const BUFFER_HUDLESS_COLOR: u32 = 2;
 pub const BUFFER_SCALING_INPUT_COLOR: u32 = 3;
 pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
+pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
 
 // `sl::ResourceType` (a char).
@@ -169,6 +192,24 @@ pub const DLSS_MAX_QUALITY: u32 = 3;
 pub const DLSS_ULTRA_PERFORMANCE: u32 = 4;
 pub const DLSS_ULTRA_QUALITY: u32 = 5;
 pub const DLSS_DLAA: u32 = 6;
+
+// `sl::DLSSGMode`, `sl::DLSSGFlags`.
+pub const DLSSG_OFF: u32 = 0;
+pub const DLSSG_ON: u32 = 1;
+pub const DLSSG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
+
+// `sl::ReflexMode`.
+pub const REFLEX_OFF: u32 = 0;
+pub const REFLEX_LOW_LATENCY: u32 = 1;
+pub const REFLEX_LOW_LATENCY_WITH_BOOST: u32 = 2;
+
+// `sl::PCLMarker`.
+pub const SIMULATION_START: u32 = 0;
+pub const SIMULATION_END: u32 = 1;
+pub const RENDER_SUBMIT_START: u32 = 2;
+pub const RENDER_SUBMIT_END: u32 = 3;
+pub const PRESENT_START: u32 = 4;
+pub const PRESENT_END: u32 = 5;
 
 /// `sl::Preferences` (version 1).
 #[repr(C)]
@@ -480,6 +521,112 @@ impl Default for DlssOptimalSettings {
     }
 }
 
+/// `sl::DLSSGOptions` (version 5).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssgOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub num_frames_to_generate: u32,
+    pub flags: u32,
+    pub dynamic_res_width: u32,
+    pub dynamic_res_height: u32,
+    pub num_back_buffers: u32,
+    pub mvec_depth_width: u32,
+    pub mvec_depth_height: u32,
+    pub color_width: u32,
+    pub color_height: u32,
+    pub color_buffer_format: u32,
+    pub mvec_buffer_format: u32,
+    pub depth_buffer_format: u32,
+    pub hud_less_buffer_format: u32,
+    pub ui_buffer_format: u32,
+    pub on_error_callback: Option<ApiErrorCallback>,
+    pub reserved15: u8,
+    pub queue_parallelism_mode: u32,
+    pub enable_user_interface_recomposition: u8,
+    pub dynamic_target_frame_rate: f32,
+}
+
+/// `PFunOnAPIErrorCallback`: the HRESULT a present returned (a union of
+/// HRESULT and VkResult, passed by reference).
+pub type ApiErrorCallback = unsafe extern "C" fn(error: *const i32);
+
+impl DlssgOptions {
+    pub fn new(mode: u32) -> Self {
+        DlssgOptions {
+            base: BaseStructure::new(DLSSG_OPTIONS, 5),
+            mode,
+            num_frames_to_generate: 1,
+            flags: 0,
+            dynamic_res_width: 0,
+            dynamic_res_height: 0,
+            num_back_buffers: 0,
+            mvec_depth_width: 0,
+            mvec_depth_height: 0,
+            color_width: 0,
+            color_height: 0,
+            color_buffer_format: 0,
+            mvec_buffer_format: 0,
+            depth_buffer_format: 0,
+            hud_less_buffer_format: 0,
+            ui_buffer_format: 0,
+            on_error_callback: None,
+            reserved15: INVALID,
+            queue_parallelism_mode: 0,
+            enable_user_interface_recomposition: FALSE,
+            dynamic_target_frame_rate: 0.0,
+        }
+    }
+}
+
+/// `sl::DLSSGState` (version 4).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssgState {
+    pub base: BaseStructure,
+    pub estimated_vram_usage_in_bytes: u64,
+    pub status: u32,
+    pub min_width_or_height: u32,
+    pub num_frames_actually_presented: u32,
+    pub num_frames_to_generate_max: u32,
+    pub reserved4: u8,
+    pub is_vsync_support_available: u8,
+    pub inputs_processing_completion_fence: *mut c_void,
+    pub last_present_inputs_processing_completion_fence_value: u64,
+    pub is_dynamic_mfg_supported: u8,
+}
+
+impl Default for DlssgState {
+    fn default() -> Self {
+        DlssgState {
+            base: BaseStructure::new(DLSSG_STATE, 4),
+            estimated_vram_usage_in_bytes: 0,
+            status: 0,
+            min_width_or_height: 0,
+            num_frames_actually_presented: 0,
+            num_frames_to_generate_max: 0,
+            reserved4: 0,
+            is_vsync_support_available: 0,
+            inputs_processing_completion_fence: std::ptr::null_mut(),
+            last_present_inputs_processing_completion_fence_value: 0,
+            is_dynamic_mfg_supported: 0,
+        }
+    }
+}
+
+/// `sl::ReflexOptions`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ReflexOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub frame_limit_us: u32,
+    pub use_markers_to_optimize: bool,
+    pub virtual_key: u16,
+    pub id_thread: u32,
+}
+
 pub type FrameToken = c_void;
 
 // The exported functions (`sl_core_api.h`): C++ references are pointers;
@@ -517,6 +664,11 @@ pub type SlSetD3DDevice = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type SlDlssGetOptimalSettings =
     unsafe extern "C" fn(*const DlssOptions, *mut DlssOptimalSettings) -> i32;
 pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> i32;
+pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
+pub type SlDlssgGetState =
+    unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
+pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
+pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
 
 /// The name of an `sl::Result`, for the log.
 pub fn result_name(code: i32) -> &'static str {
@@ -610,6 +762,15 @@ mod tests {
         assert_eq!(offset_of!(DlssOptimalSettings, render_height_max), 56);
         assert_eq!(size_of::<Resource>(), 112);
         assert_eq!(size_of::<ResourceTag>(), 64);
+        assert_eq!(offset_of!(DlssgOptions, on_error_callback), 96);
+        assert_eq!(offset_of!(DlssgOptions, queue_parallelism_mode), 108);
+        assert_eq!(offset_of!(DlssgOptions, dynamic_target_frame_rate), 116);
+        assert_eq!(size_of::<DlssgOptions>(), 120);
+        assert_eq!(offset_of!(DlssgState, num_frames_actually_presented), 48);
+        assert_eq!(offset_of!(DlssgState, inputs_processing_completion_fence), 64);
+        assert_eq!(offset_of!(DlssgState, is_dynamic_mfg_supported), 80);
+        assert_eq!(offset_of!(ReflexOptions, virtual_key), 42);
+        assert_eq!(size_of::<ReflexOptions>(), 48);
     }
 
     #[test]

@@ -1,10 +1,10 @@
-# Fetches the NVIDIA files DLSS Super Resolution needs from NVIDIA's own GitHub (the Streamline SDK release) into
-# nvidia-sdk\Streamline\bin\x64 here (git-ignored), where scripts\play-scarlett.ps1 -DLSS looks for them. They are
-# NVIDIA's, under NVIDIA's licences (saved beside them: read them); this repository does not and may not carry
-# them, so each person gets them from NVIDIA directly. Get-NVIDIA-DLSS.cmd in the repository's folder runs this.
+# Fetches the NVIDIA files DLSS Super Resolution and DLSS Frame Generation need (about 70 MB) from NVIDIA's
+# own GitHub (the Streamline SDK release) into nvidia-sdk\Streamline\bin\x64 here (git-ignored), where
+# scripts\play-scarlett.ps1 -DLSS / -FrameGen looks for them. They are NVIDIA's, under NVIDIA's licences
+# (saved beside them: read them); this repository does not and may not carry them, so each person gets them
+# from NVIDIA directly. Get-NVIDIA-DLSS.cmd in the repository's folder runs this.
 # Nothing of NVIDIA's is needed to build the layer: the files are loaded when the game runs.
-# Taken from trustno1-coder/VIctory-NVIDIA (scripts/get-nvidia-sdks.ps1, GPL-3.0-or-later); frame generation's
-# files (sl.dlss_g, sl.reflex, sl.pcl, nvngx_dlssg) are left out: victory-scarlett runs DLSS Super Resolution only.
+# Taken from trustno1-coder/VIctory-NVIDIA (scripts/get-nvidia-sdks.ps1, GPL-3.0-or-later).
 param(
     [string]$StreamlineTag = 'v2.14.16',
     # Another folder for them than nvidia-sdk here.
@@ -15,8 +15,8 @@ $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar ma
 $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'nvidia-sdk' }
 $sl = Join-Path $sdk 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
-# What is loaded when the game runs: Streamline's interposer, its common and DLSS plugins, and DLSS itself.
-$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll'
+# What is loaded when the game runs: Streamline's interposer, common, DLSS, Frame Generation, Reflex/PCL plugins and models.
+$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
 function Get-File([string]$Url, [string]$To) {
@@ -101,7 +101,7 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     $got
 }
 
-Write-Host "NVIDIA Streamline $StreamlineTag with DLSS Super Resolution, from github.com/NVIDIA-RTX/Streamline:"
+Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and Frame Generation, from github.com/NVIDIA-RTX/Streamline:"
 $missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if (-not $missing) {
     Write-Host "  all there already: $bin"
@@ -134,6 +134,6 @@ if (-not $missing) {
 }
 $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if ($still) { throw "Not there after all: $($still -join ', ')" }
-Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS)"
+Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
 Write-Host ''
 Write-Host 'Done. They are used from the next start.'

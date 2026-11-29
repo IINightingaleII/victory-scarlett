@@ -70,12 +70,9 @@ pub fn run(
             if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "1" } else { "0" },
         );
     }
-    // DLSS Super Resolution (`VICTORY_DLSS_MODE`, off by default): Streamline
-    // is loaded before the host GPU and the title's imports, and fails soft.
-    // Series S only: there the title upscales through its FidelityFX, whose
-    // upscale dispatches DLSS takes; Series X renders through its own
-    // temporal pass, which nothing here patches.
-    // A setting it cannot read leaves DLSS off; the run goes on.
+    // DLSS Super Resolution & Frame Generation (`VICTORY_DLSS_MODE`,
+    // `VICTORY_FRAMEGEN`, off by default): Streamline is loaded before the
+    // host GPU and the title's imports, and fails soft.
     let dlss_asked = victory_hle::streamline::Asked::from_env()
         .inspect_err(|why| {
             println!("upscaling      DLSS off: {why}");
@@ -84,30 +81,45 @@ pub fn run(
     // The DLSS mode when Streamline loaded with it (the render size patch needs it).
     let mut dlss_on = None;
     if let Some(dlss_asked) = &dlss_asked
-        && let Some(mode) = dlss_asked.mode
+        && dlss_asked.any()
     {
-        let on = match console {
+        let avail = match console {
             Console::SeriesS => victory_hle::streamline::init(dlss_asked),
             Console::SeriesX => {
                 victory_hle::streamline::not_started("Series X: no FidelityFX path");
-                false
+                victory_hle::streamline::Available::default()
             }
         };
-        if on {
-            dlss_on = Some(mode);
-        }
-        println!(
-            "upscaling      DLSS {} ({}){}",
-            if on { "on" } else { "asked, not available" },
-            mode.name(),
-            match console {
-                Console::SeriesX =>
-                    ": Series X renders through its own temporal pass (DLSS is Series S only for now)",
-                Console::SeriesS if !on =>
-                    ": the title's own FidelityFX upscales (see the log for why)",
-                Console::SeriesS => "",
+        if let Some(mode) = dlss_asked.mode {
+            if avail.dlss {
+                dlss_on = Some(mode);
             }
-        );
+            println!(
+                "upscaling      DLSS {} ({}){}",
+                if avail.dlss { "on" } else { "asked, not available" },
+                mode.name(),
+                match console {
+                    Console::SeriesX =>
+                        ": Series X renders through its own temporal pass (DLSS is Series S only for now)",
+                    Console::SeriesS if !avail.dlss =>
+                        ": the title's own FidelityFX upscales (see the log for why)",
+                    Console::SeriesS => "",
+                }
+            );
+        }
+        if dlss_asked.framegen {
+            println!(
+                "frame gen      DLSS Frame Generation {}{}",
+                if avail.framegen { "on" } else { "asked, not available" },
+                match console {
+                    Console::SeriesX =>
+                        " (Series S only for now)",
+                    Console::SeriesS if !avail.framegen =>
+                        " (see the log for why)",
+                    Console::SeriesS => "",
+                }
+            );
+        }
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;

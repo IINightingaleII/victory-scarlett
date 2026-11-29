@@ -1141,9 +1141,10 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        // DLSS (`VICTORY_DLSS_MODE`): Streamline is given the device; the
-        // device, its queue and our swap chain stay ours.
-        crate::streamline::device_made(&device);
+        // DLSS (`VICTORY_DLSS_MODE`, `VICTORY_FRAMEGEN`): Streamline is given
+        // the device; when Frame Generation is enabled, it returns the native
+        // interface of a direct queue created through Streamline's proxy.
+        let sl_queue = crate::streamline::device_made(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1182,10 +1183,13 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = match sl_queue {
+            Some(q) => q,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -2710,6 +2714,8 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Upscaling ID recorded onto this host list, if any (for Streamline FG submission tracking).
+    upscale_id: Option<u64>,
 }
 
 impl Deferred {
@@ -6326,6 +6332,11 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
+            for list in runs {
+                if let Some(id) = list.deferred().upscale_id {
+                    crate::streamline::submitted(id);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
@@ -6420,6 +6431,11 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        for list in runs {
+            if let Some(id) = list.deferred().upscale_id {
+                crate::streamline::submitted(id);
+            }
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -6936,6 +6952,11 @@ impl HostList {
     /// can renew long-lived allocators (`VICTORY_ALLOCATOR_RENEW`).
     pub(crate) fn note_recorded(&self) {
         self.recorded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded an upscaling pass for Frame Generation ordering.
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.deferred().upscale_id = Some(id);
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -10130,6 +10151,17 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 2;
+/// Back buffers when DLSS Frame Generation (up to 6X MFG) is active,
+/// preventing DXGI flip-discard back-buffer starvation (PR #1271).
+pub(crate) const FG_BUFFERS: u32 = 8;
+
+pub(crate) fn swap_buffers() -> u32 {
+    if crate::streamline::framegen_ready() {
+        FG_BUFFERS
+    } else {
+        BUFFERS
+    }
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
@@ -10639,10 +10671,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            crate::streamline::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(swap_buffers(), width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -10861,8 +10894,17 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            let presenting = crate::streamline::present_begins(
+                frame,
+                crate::streamline::Planes {
+                    base: (texture, state_u32),
+                    overlay,
+                    size: [width, height],
+                },
+            );
             // (Fox port A) `VICTORY_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
             let _ = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| p.swap_chain.Present(0, DXGI_PRESENT(flags)));
+            crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             {
@@ -10904,13 +10946,30 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: swap_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let swap_chain = if let Some((proxy_factory, proxy_queue)) =
+                crate::streamline::swap_chain_factory(&factory)
+            {
+                match proxy_factory.CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None) {
+                    Ok(sc) => {
+                        crate::streamline::swap_chain_made(true, None);
+                        sc.cast::<IDXGISwapChain3>()?
+                    }
+                    Err(e) => {
+                        crate::streamline::swap_chain_made(false, Some(&e));
+                        factory
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                }
+            } else {
+                factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

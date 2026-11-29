@@ -128,7 +128,7 @@ fn read_room_percent() -> String {
 }
 
 /// The performance rows. Rejected knobs (`TEXTURE_RAM_CAPS=0`, `VRAM_RAW_PCT`,
-/// `UNMAP_EXACT`, `PAGE_MIGRATE`) and frame generation are not here on purpose.
+/// `UNMAP_EXACT`, `PAGE_MIGRATE`) are not here on purpose.
 static PERF: [Item; 12] = [
     Item {
         var: "VICTORY_CARD_ROOM_FOR_TARGETS_MB",
@@ -467,7 +467,7 @@ mod tests {
             }
         }
         assert!(picture_items().iter().all(|i| i.owner == Owner::Picture));
-        for rejected in ["VICTORY_TEXTURE_RAM_CAPS", "VICTORY_VRAM_RAW_PCT", "VICTORY_UNMAP_EXACT", "VICTORY_PAGE_MIGRATE", "VICTORY_FRAMEGEN"] {
+        for rejected in ["VICTORY_TEXTURE_RAM_CAPS", "VICTORY_VRAM_RAW_PCT", "VICTORY_UNMAP_EXACT", "VICTORY_PAGE_MIGRATE"] {
             assert!(find(rejected).is_none(), "{rejected}");
         }
     }

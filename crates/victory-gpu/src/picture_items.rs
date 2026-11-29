@@ -24,6 +24,25 @@ fn poke_dlss_active(value: &str) {
 #[cfg(not(windows))]
 fn poke_dlss_active(_: &str) {}
 
+#[cfg(windows)]
+fn poke_framegen_x(value: &str) {
+    let times = value.trim().parse::<u32>().unwrap_or(2);
+    crate::streamline::set_framegen(times);
+}
+#[cfg(not(windows))]
+fn poke_framegen_x(_: &str) {}
+
+fn read_framegen_x() -> String {
+    #[cfg(windows)]
+    {
+        crate::streamline::framegen_wanted().to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "2".into()
+    }
+}
+
 fn read_dlss_active() -> String {
     #[cfg(windows)]
     {
@@ -74,7 +93,7 @@ const DLSS_NOTE_AS_QUALITY: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY, UNLE
 const DLSS_NOTE_ULTRA: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY. WITH SERIES S RENDER SIZE FROM DLSS MODE: 540P, AS PERFORMANCE. NEEDS THE NVIDIA FILES";
 
 /// The picture rows.
-pub(crate) static ITEMS: [Item; 7] = [
+pub(crate) static ITEMS: [Item; 9] = [
     Item {
         // Not a switch of the game: the launcher reads it (its `-Console`), and the game
         // sets it at start to the console it runs as (apps/victory/src/run.rs).
@@ -184,6 +203,44 @@ pub(crate) static ITEMS: [Item; 7] = [
         ],
         poke: Some(poke_dlss_active),
         read: Some(read_dlss_active),
+    },
+    Item {
+        var: "VICTORY_FRAMEGEN",
+        label: "DLSS FRAME GENERATION",
+        values: &[("0", "OFF"), ("1", "ON")],
+        default: "0",
+        apply: Apply::Restart,
+        owner: Owner::Picture,
+        warnings: &[(
+            "1",
+            "RTX 40/50 ONLY, NEEDS NVIDIA FILES AND ASYNC SUBMIT. CHANGE 2X-6X LIVE BELOW",
+        )],
+        poke: None,
+        read: None,
+    },
+    Item {
+        var: "VICTORY_FRAMEGEN_X",
+        label: "FRAME GEN MULTIPLIER",
+        values: &[
+            ("2", "2X"),
+            ("3", "3X (RTX 50)"),
+            ("4", "4X (RTX 50)"),
+            ("5", "5X (RTX 50)"),
+            ("6", "6X (RTX 50)"),
+            ("0", "OFF (PAUSED)"),
+        ],
+        default: "2",
+        apply: Apply::Live,
+        owner: Owner::Picture,
+        warnings: &[
+            ("3", "3X MULTI-FRAME GEN: RTX 50 ONLY (CLAMPS TO 2X ON RTX 40)"),
+            ("4", "4X MULTI-FRAME GEN: RTX 50 ONLY (CLAMPS TO 2X ON RTX 40)"),
+            ("5", "5X MULTI-FRAME GEN: RTX 50 ONLY (CLAMPS TO 2X ON RTX 40)"),
+            ("6", "6X MULTI-FRAME GEN: RTX 50 ONLY (CLAMPS TO 2X ON RTX 40)"),
+            ("0", "FRAME GENERATION PAUSED UNTIL TURNED BACK UP"),
+        ],
+        poke: Some(poke_framegen_x),
+        read: Some(read_framegen_x),
     },
     Item {
         var: "VICTORY_OVERLAY",
