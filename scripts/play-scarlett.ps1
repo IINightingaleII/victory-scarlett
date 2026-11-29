@@ -23,6 +23,8 @@
 #              structure (no cost measured); the first start after a change of this re-translates shaders.
 # -Hooks       with the memory hooks: faster, but they can show a few small textures with old contents for a
 #              moment. Off by default until that is fixed.
+# -KnownWrites enable VICTORY_KNOWN_WRITES=1 for buffer copies only (cuts guards lock contention without
+#              touching texture refreshes). Off by default.
 # -NoPrecompile  skip the step below
 # -OnlyPrecompile  do the step below and stop, without starting the game
 # -More        other settings, last word: -More @{ VICTORY_LOG = 'warn' }
@@ -61,6 +63,7 @@ param(
     [switch]$NoProbeRays,
     [switch]$ProbeRays,
     [switch]$Hooks,
+    [switch]$KnownWrites,
     [switch]$NoHooks,
     [switch]$NoPrecompile,
     [switch]$OnlyPrecompile,
@@ -251,6 +254,9 @@ $set = [ordered]@{
 if ($Hooks -and -not $NoHooks) {
     # The memory hooks
     $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1'
+} elseif ($KnownWrites -and -not $NoHooks) {
+    # Buffer-copy write-filter hook only (leaves texture refreshes unchanged)
+    $set.VICTORY_KNOWN_WRITES = '1'
 }
 if (-not $RayTracing) {
     # Indirect bounce stand-in for dark interiors when RT is off (drops stale probe leftover hue by default)
@@ -315,6 +321,14 @@ if ($DryRun) {
     $sizeShown = if ($set.Contains('VICTORY_DLSS_SIZE')) { $set['VICTORY_DLSS_SIZE'] } else { 'game' }
     $sizeFromShown = if ($More.Contains('VICTORY_DLSS_SIZE')) { '-More' } else { $dlssSizeFrom }
     Write-Host ("  Series S render size = {0}   [from {1}]" -f $sizeShown, $sizeFromShown)
+    $hooksMode = if ($set['VICTORY_GPU_ONLY'] -eq '1' -and $set['VICTORY_KNOWN_WRITES'] -eq '1') {
+        'full (GPU_ONLY + KNOWN_WRITES)'
+    } elseif ($set['VICTORY_KNOWN_WRITES'] -eq '1') {
+        'known-writes (KNOWN_WRITES only)'
+    } else {
+        'off'
+    }
+    Write-Host ("  memory hooks = {0}" -f $hooksMode)
     foreach ($k in $fromFile.Keys) {
         $wins = switch ($k) {
             'VICTORY_CONSOLE' { $consoleFrom }
@@ -329,7 +343,7 @@ if ($DryRun) {
         }
         Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
     }
-    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS', 'VICTORY_BUFFERS_AHEAD', 'VICTORY_ALIAS_TARGETS', 'VICTORY_HEAP_SYNC_AT_SUBMIT') {
+    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS', 'VICTORY_BUFFERS_AHEAD', 'VICTORY_ALIAS_TARGETS', 'VICTORY_HEAP_SYNC_AT_SUBMIT', 'VICTORY_KNOWN_WRITES', 'VICTORY_GPU_ONLY') {
         Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
     }
     exit 0
