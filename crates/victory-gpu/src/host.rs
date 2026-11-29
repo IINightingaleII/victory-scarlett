@@ -5979,9 +5979,9 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        // (Coder W, `VICTORY_FILL_FROM_PLACED`) Fills that read a copy at its place read its source.
-        if late && place::fill_from_placed() != 0 {
-            let written = line().written.clone();
+        // (Coder W, `VICTORY_FILL_FROM_PLACED`) Fills and copies that read a copy at its place read its source.
+        if place::fill_from_placed() != 0 && (late || place::has_placed(runs)) {
+            let written = if late { line().written.clone() } else { Vec::new() };
             place::redirect_fills(runs, &written);
         }
         let own = if late { self.card_steps(runs) } else { None };

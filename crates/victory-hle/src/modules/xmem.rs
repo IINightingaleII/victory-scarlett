@@ -184,6 +184,13 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    } else if !at.is_null()
+        && placeholder
+        && flags & ADDRESS_32BIT != 0
+        && size >= 16 * MIB
+        && port_constants_on()
+    {
+        note_low_reservation(at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -410,6 +417,7 @@ unsafe fn free_title_virtual(address: *mut c_void, size: usize, kind: u32) -> BO
             }
             end.saturating_sub(at).max(PAGE)
         };
+        forget_low_reservation(address as usize, free_len);
         victory_gpu::title_memory_freeing(address as usize, free_len);
         victory_gpu::title_memory_freed(address as usize, size);
     }
@@ -428,6 +436,196 @@ unsafe fn free_title_virtual(address: *mut c_void, size: usize, kind: u32) -> BO
 fn pool_inplace_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_POOL_INPLACE").is_some_and(|v| v == "1"));
     *ON
+}
+
+/// Whether medium physical-page sections backing `< 4 GiB` (`ADDRESS_32BIT`)
+/// graphics reservations are created with `SEC_COMMIT` and slice-aligned on
+/// first map so `victory_gpu::port` can open them zero-copy in place
+/// (`VICTORY_PORT_CONSTANTS`, default `1`; `0` disables).
+fn port_constants_on() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_PORT_CONSTANTS").is_none_or(|v| v != "0"));
+    *ON
+}
+
+struct LowReservation {
+    base: usize,
+    len: usize,
+    /// `(section_arc_ptr, section_pages, first_index)` once anchored.
+    anchor: Option<(usize, usize, usize)>,
+}
+
+static LOW_RESERVATIONS: LazyLock<Mutex<Vec<LowReservation>>> = LazyLock::new(Default::default);
+
+fn note_low_reservation(base: usize, len: usize) {
+    if len == 0 || base >= (1usize << 32) {
+        return;
+    }
+    let end = base.saturating_add(len);
+    {
+        let mut res = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        res.retain(|r| r.base >= end || base >= r.base.saturating_add(r.len));
+        res.push(LowReservation {
+            base,
+            len,
+            anchor: None,
+        });
+    }
+    victory_gpu::port_reservation(base as u64, len as u64);
+}
+
+fn forget_low_reservation(at: usize, len: usize) {
+    if len == 0 || at >= (1usize << 32) {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let had = {
+        let mut res = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = res.len();
+        res.retain(|r| r.base >= end || at >= r.base.saturating_add(r.len));
+        res.len() != before
+    };
+    if had {
+        victory_gpu::port_forget(at as u64, len as u64);
+    }
+}
+
+/// Aligns fresh (unmapped, untouched) slices of a section backing a `< 4 GiB`
+/// placeholder reservation so even out-of-order sub-range maps form one
+/// contiguous section run ([`victory_gpu::port`]).
+fn arrange(base: usize, pages: &[usize]) {
+    if pages.is_empty() || base >= (1usize << 32) || !base.is_multiple_of(PAGE) {
+        return;
+    }
+    let map_end = base.saturating_add(pages.len().saturating_mul(PAGE));
+    let Some((res_base, res_len, anchor)) = ({
+        let res = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        res.iter()
+            .find(|r| r.base <= base && map_end <= r.base.saturating_add(r.len))
+            .map(|r| (r.base, r.len, r.anchor))
+    }) else {
+        return;
+    };
+    let res_pages = res_len / PAGE;
+    let rel_offset = (base - res_base) / PAGE;
+    if pages.len() > 1 {
+        let mut uniq = pages.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        if uniq.len() != pages.len() {
+            return;
+        }
+    }
+    let (sec, sec_ptr, sec_pages, first_index, already) = {
+        let table = page_table();
+        let Some(first) = table.pages.get(&pages[0]) else {
+            return;
+        };
+        let sec = first.section.clone();
+        let sec_ptr = Arc::as_ptr(&sec) as usize;
+        let sec_pages = sec.pages;
+        if sec_pages < res_pages
+            || !pages[1..].iter().all(|p| {
+                table
+                    .pages
+                    .get(p)
+                    .is_some_and(|s| Arc::ptr_eq(&s.section, &sec))
+            })
+        {
+            return;
+        }
+        let Some(first_index) = (match anchor {
+            Some((a_ptr, a_pages, a_first)) => {
+                (a_ptr == sec_ptr && a_pages == sec_pages).then_some(a_first)
+            }
+            None if sec_pages == res_pages => Some(0),
+            None => first
+                .index
+                .checked_sub(rel_offset)
+                .filter(|&f| f + res_pages <= sec_pages),
+        }) else {
+            return;
+        };
+        let already = pages.iter().enumerate().all(|(k, p)| {
+            table
+                .pages
+                .get(p)
+                .is_some_and(|s| s.index == first_index + rel_offset + k)
+        });
+        (sec, sec_ptr, sec_pages, first_index, already)
+    };
+    if already {
+        let mut res = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = res.iter_mut().find(|r| r.base == res_base && r.len == res_len) {
+            r.anchor.get_or_insert((sec_ptr, sec_pages, first_index));
+        }
+        return;
+    }
+    // Check `SHOWN` and drop it before taking `page_table_mut()`.
+    let shown_slices = {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        let mut bits = vec![false; sec_pages];
+        for (&(of, idx), at) in &shown.pages {
+            if of == sec_ptr && !at.is_empty() && idx < sec_pages {
+                bits[idx] = true;
+            }
+        }
+        for &(_, len, of, index) in &shown.long {
+            if of == sec_ptr {
+                for idx in index..(index + len / PAGE).min(sec_pages) {
+                    bits[idx] = true;
+                }
+            }
+        }
+        bits
+    };
+    let mut table = page_table_mut();
+    let mut by_index = vec![0usize; sec_pages];
+    for (&page_num, slice) in &table.pages {
+        if Arc::as_ptr(&slice.section) as usize == sec_ptr && slice.index < sec_pages {
+            by_index[slice.index] = page_num;
+        }
+    }
+    for (k, &page_num) in pages.iter().enumerate() {
+        let Some(slice) = table.pages.get(&page_num) else {
+            return;
+        };
+        if Arc::as_ptr(&slice.section) as usize != sec_ptr {
+            return;
+        }
+        let cur = slice.index;
+        let want = first_index + rel_offset + k;
+        if cur == want {
+            continue;
+        }
+        if cur >= sec_pages
+            || want >= sec_pages
+            || by_index[want] == 0
+            || shown_slices[cur]
+            || shown_slices[want]
+            || !sec.is_fresh_slice(cur)
+            || !sec.is_fresh_slice(want)
+        {
+            return;
+        }
+    }
+    for (k, &page_num) in pages.iter().enumerate() {
+        let want = first_index + rel_offset + k;
+        let cur = table.pages.get(&page_num).expect("checked above").index;
+        if cur == want {
+            continue;
+        }
+        let other_page = by_index[want];
+        table.pages.get_mut(&page_num).expect("checked above").index = want;
+        table.pages.get_mut(&other_page).expect("checked above").index = cur;
+        by_index[want] = page_num;
+        by_index[cur] = other_page;
+    }
+    drop(table);
+    let mut res = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = res.iter_mut().find(|r| r.base == res_base && r.len == res_len) {
+        r.anchor.get_or_insert((sec_ptr, sec_pages, first_index));
+    }
 }
 
 /// A retail console has no tools memory.
@@ -485,7 +683,11 @@ impl Section {
         if base == 0 {
             return None;
         }
-        if !self.sec_commit {
+        if self.sec_commit {
+            for p in index..index + n {
+                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+            }
+        } else {
             let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
             let mut page = index;
             while page < index + n {
@@ -535,11 +737,23 @@ impl Section {
             || self.committed.get(index / 64).is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) >> (index % 64) & 1 != 0)
     }
 
+    /// Whether slice `index` has never been committed into a mapped view nor
+    /// written through [`Section::window`] (so its bytes are still all zero).
+    fn is_fresh_slice(&self, index: usize) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        index < self.pages
+            && (self.committed[index / 64].load(Acquire) >> (index % 64) & 1 == 0)
+            && (self.resident[index / 64].load(Acquire) >> (index % 64) & 1 == 0)
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
         if self.sec_commit {
+            for p in index..(index + len / PAGE).min(self.pages) {
+                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+            }
             return true;
         }
         let pages = index..(index + len / PAGE).min(self.pages);
@@ -748,11 +962,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes. When `VICTORY_POOL_INPLACE` (or
-    // Wine) is active, try `SEC_COMMIT` first so D3D12 can open the section as
-    // a zero-copy heap (touch-on-demand, 0 MB working set until written); if the
-    // OS refuses the commit upfront, fall back cleanly to `SEC_RESERVE`.
-    let want_commit = on_wine() || pool_inplace_on();
+    // A pagefile-backed section of `size` bytes. Create with `SEC_COMMIT` when
+    // Wine or `VICTORY_POOL_INPLACE` asks, or for medium standalone sections
+    // (`16..=384 MiB`) under `VICTORY_PORT_CONSTANTS` so `victory_gpu::port` can
+    // open `< 4 GiB` graphics arenas zero-copy via `OpenExistingHeapFromFileMapping`
+    // while keeping multi-gigabyte streaming pools on `SEC_RESERVE`.
+    let want_commit = on_wine()
+        || pool_inplace_on()
+        || (port_constants_on() && (16 * MIB..=384 * MIB).contains(&size));
     // SAFETY: plain section creation.
     let (mut handle, mut sec_commit) = unsafe {
         let flags = PAGE_READWRITE | if want_commit { SEC_COMMIT } else { SEC_RESERVE };
@@ -1630,6 +1847,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     let Some(pages) = pages else {
         return address;
     };
+    if port_constants_on() {
+        arrange(base, &pages);
+    }
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
@@ -1773,7 +1993,10 @@ fn scatter_now(addresses: *const *mut c_void, n: usize, pages: *const usize) -> 
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
+        if wanted
+            .iter()
+            .all(|w| w.0 % PAGE == 0 && (!port_constants_on() || w.0 >= 1usize << 32))
+        {
             return scatter(&wanted).into();
         }
     }
@@ -1809,6 +2032,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// [`map_alias`]; `alone`: not a range of [`map_aliases_now`], which counts
 /// its runs itself (`VICTORY_MAP_RUNS`).
 fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
+    if (to as usize) < (1usize << 32) {
+        forget_low_reservation(to as usize, len as usize);
+    }
     if from != 0 {
         victory_gpu::loadmeter::gpu_view(to as usize, len as usize);
         super::pagekinds::gpu_view(to as usize, len as usize);
@@ -1892,6 +2118,11 @@ fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _timed = soft::Timed::copies();
+    for &(to, _, len) in ranges {
+        if (to as usize) < (1usize << 32) {
+            forget_low_reservation(to as usize, len as usize);
+        }
+    }
     if victory_gpu::loadmeter::on() || super::pagekinds::on() {
         for &(to, from, len) in ranges {
             if from != 0 {
@@ -5186,5 +5417,69 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn arrange_makes_out_of_order_low_reservation_one_contiguous_run() {
+        const N: usize = 32;
+        let pages = allocate(N);
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: (u32::MAX as usize) as *mut c_void,
+            Alignment: 0,
+        };
+        let mut param = MEM_EXTENDED_PARAMETER::default();
+        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: reserves a 32-bit placeholder region owned and freed by this test.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                N * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &mut param,
+                1,
+            )
+        } as usize;
+        if base == 0 || base >= (1usize << 32) {
+            assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+            return;
+        }
+        note_low_reservation(base, N * PAGE);
+        // Simulate out-of-order sub-range mappings like a < 4 GiB graphics arena:
+        // map pages[0..24] at offset +8 pages first, then pages[24..28] at +0, then pages[28..32] at +4 pages.
+        let p0 = XMemMapPhysicalPages((base + 8 * PAGE) as *mut c_void, 24, pages[..24].as_ptr());
+        assert_eq!(p0 as usize, base + 8 * PAGE);
+        let p1 = XMemMapPhysicalPages(base as *mut c_void, 4, pages[24..28].as_ptr());
+        assert_eq!(p1 as usize, base);
+        let p2 = XMemMapPhysicalPages((base + 4 * PAGE) as *mut c_void, 4, pages[28..32].as_ptr());
+        assert_eq!(p2 as usize, base + 4 * PAGE);
+
+        {
+            let phys = physical();
+            let first_sec = phys.slice_at(base).expect("mapped at base").section;
+            for k in 0..N {
+                let s = phys.slice_at(base + k * PAGE).expect("every page mapped");
+                assert!(Arc::ptr_eq(&s.section, &first_sec));
+                assert_eq!(s.index, k, "out-of-order sub-range map should align to section slice {k}");
+            }
+        }
+
+        // Write a sentinel byte to page 0 so its slice is marked committed/dirty, and confirm
+        // re-arranging a second conflicting range never touches already-mapped slices.
+        // SAFETY: mapped read-write view above.
+        unsafe { (base as *mut u64).write(0x1234_5678_9abc_def0) };
+        let stale = XMemMapPhysicalPages((base + 8 * PAGE) as *mut c_void, 4, pages[0..4].as_ptr());
+        assert_eq!(stale as usize, base + 8 * PAGE);
+        // SAFETY: page 0 bytes untouched by re-mapping another sub-range.
+        assert_eq!(unsafe { (base as *const u64).read() }, 0x1234_5678_9abc_def0);
+
+        forget_low_reservation(base, N * PAGE);
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, N, std::ptr::null()) as usize, base);
+        // SAFETY: releases placeholders freed by the test.
+        unsafe { free_title_virtual(base as *mut c_void, 0, MEM_RELEASE) };
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 }

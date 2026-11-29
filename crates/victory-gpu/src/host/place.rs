@@ -83,6 +83,14 @@ impl Placed {
             static ON: OnceLock<bool> = OnceLock::new();
             *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_NO_READBACK").is_none_or(|v| v != "0"))
         }
+        if self.shadow.is_port() {
+            let to = self.from?;
+            let mut bytes = vec![0u8; self.len];
+            copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+            // SAFETY: the list's own upload memory of that many bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
+            return None;
+        }
         if !free && self.from.is_none() {
             return None;
         }
@@ -224,7 +232,7 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| s.is_port() || (s.written() && !s.in_place()))
 }
 
 impl HostList {
@@ -237,7 +245,7 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| s.is_port() || !s.in_place()) else {
             return false;
         };
         let own = shaders_own(src, len);
@@ -401,6 +409,15 @@ mod tests {
         r.on_copy(0x8100, 0x40);
         assert_eq!(r.on_fill(0x8000, 0x40, false, |_, _| false), None);
     }
+
+    #[test]
+    fn placed_copy_redirects_unblocked_copy_and_empty_written_set() {
+        let mut r = super::Redirector::new(true, false);
+        r.on_placed(0x2000, 0x1000, 0x400, true, false, false);
+        assert_eq!(r.on_fill(0x2100, 0x80, false, |_, _| false), Some(0x1100));
+        r.on_copy(0x2080, 0x40);
+        assert_eq!(r.on_fill(0x2100, 0x80, false, |_, _| false), None);
+    }
 }
 
 /// (Coder W) `VICTORY_FILL_FROM_PLACED`: 0 off, 1 on, 2 verify.
@@ -504,11 +521,17 @@ thread_local! {
     static TO_CHECK: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether any list in `runs` contains a `Step::Placed`.
+pub(super) fn has_placed(runs: &[&HostList]) -> bool {
+    runs.iter()
+        .any(|list| list.deferred().copies.iter().any(|step| matches!(step, Step::Placed(_))))
+}
+
 /// Before the submission of `runs` is planned, with flights in the air writing `written`.
 pub(super) fn redirect_fills(runs: &[&HostList], written: &[(usize, usize)]) {
     use std::sync::atomic::Ordering::Relaxed;
     let mode = fill_from_placed();
-    if mode == 0 || written.is_empty() {
+    if mode == 0 || !has_placed(runs) {
         return;
     }
     let mut redirector = Redirector::new(fill_from_placed_own(), card_steps::stage() >= 1 && super::relay_exact());
@@ -517,7 +540,19 @@ pub(super) fn redirect_fills(runs: &[&HostList], written: &[(usize, usize)]) {
         for step in deferred.copies.iter_mut() {
             match step {
                 Step::Run(_) => redirector.on_run(),
-                &mut Step::Copy(dst, _, len) => redirector.on_copy(dst, len),
+                Step::Copy(dst, src, len) => {
+                    let (dst_val, at, n) = (*dst, *src, *len);
+                    if let Some(from) = redirector.on_fill(at, n, false, |f, m| super::read_blocked(written, f, m)) {
+                        FROM_PLACED[0].fetch_add(1, Relaxed);
+                        FROM_PLACED[1].fetch_add(n as u64, Relaxed);
+                        if mode == 1 {
+                            *src = from;
+                        } else {
+                            TO_CHECK.with_borrow_mut(|c| c.push((at, from, n)));
+                        }
+                    }
+                    redirector.on_copy(dst_val, n);
+                }
                 Step::Placed(p) => redirector.on_placed(
                     p.dst,
                     p.src,

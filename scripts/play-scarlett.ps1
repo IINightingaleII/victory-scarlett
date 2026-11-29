@@ -188,14 +188,14 @@ $set = [ordered]@{
     VICTORY_PAGE_POOL = '1'
     VICTORY_METER_THREAD = '1'; VICTORY_MEMORY_MAP = '0'
 
-    # System RAM trims (low risk): faster staging reuse/packing, idle host lists let go, windows let go on unmap,
-    # and zero-copy private heaps (VICTORY_INPLACE=1). VICTORY_POOL_INPLACE=0 keeps physical page-pool sections
-    # on SEC_RESERVE so WDDM does not pin the streaming pool and VICTORY_POOL_DISCARD=1 continues returning
-    # freed pages to Windows physical RAM.
+    # System RAM trims & zero-copy heaps: faster staging reuse/packing, idle host lists let go, windows let go on unmap,
+    # zero-copy private heaps (VICTORY_INPLACE=1), and zero-copy 32-bit arena (VICTORY_PORT_CONSTANTS=1).
+    # VICTORY_POOL_INPLACE=0 keeps physical page-pool sections on SEC_RESERVE so WDDM does not pin the streaming pool
+    # and VICTORY_POOL_DISCARD=1 continues returning freed pages to Windows physical RAM.
     # (VICTORY_WINDOW_KB=1024 / VICTORY_WINDOW_TAILS=1 / VICTORY_SEND_SPARE_MB=128 cost frame rate: left out)
     VICTORY_LIST_POOL_IDLE_S = '10'; VICTORY_STAGING_REST_MS = '250'; VICTORY_STAGING_PACK = '1'
     VICTORY_WINDOW_UNMAP = '1'
-    VICTORY_INPLACE = '1'; VICTORY_POOL_INPLACE = '0'
+    VICTORY_INPLACE = '1'; VICTORY_POOL_INPLACE = '0'; VICTORY_PORT_CONSTANTS = '1'
 
     # Refresh contention: exact sub-range page refreshes, narrow write flushes, unchanged root arguments left out.
     # (VICTORY_GUARD_REST=15000 / VICTORY_BIND_SAME / VICTORY_LIST_BATCH cost frame rate: left out)
@@ -287,7 +287,7 @@ if ($DryRun) {
         }
         Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
     }
-    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE') {
+    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS') {
         Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
     }
     exit 0

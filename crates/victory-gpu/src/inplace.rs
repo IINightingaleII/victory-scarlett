@@ -178,6 +178,17 @@ pub(crate) fn stats_snapshot() -> [u64; 10] {
     ]
 }
 
+/// Where a zero-copy in-place buffer gets its host backing heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaceKind {
+    /// Private committed title memory opened via `OpenExistingHeapFromAddress1`.
+    Private,
+    /// Committed streaming physical-page pool section opened via `OpenExistingHeapFromFileMapping`.
+    Section,
+    /// `< 4 GiB` (`ADDRESS_32BIT`) physical-page graphics/constants arena opened via `port`.
+    Port,
+}
+
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
@@ -186,8 +197,8 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
-    /// True when placed inside a committed section heap (`From::Section`).
-    pub(crate) from_section: bool,
+    /// Backing heap kind.
+    pub(crate) kind: PlaceKind,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -204,13 +215,18 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, from_section: false })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, kind: PlaceKind::Private })
 }
 
 /// Places a buffer over `[start, start + len)` when the entire aligned 64 KiB
 /// span is a contiguous run (`Cover::Run`) of a `SEC_COMMIT` physical-page
 /// section, opening the section heap once and caching it across views.
-pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Result<Option<Placed>, windows::core::Error> {
+pub(crate) fn place_section(
+    device: &ID3D12Device,
+    start: u64,
+    len: u64,
+    kind: PlaceKind,
+) -> Result<Option<Placed>, windows::core::Error> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
     let bias = start - at;
@@ -265,7 +281,71 @@ pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Resu
     }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
-    Ok(Some(Placed { buffer, heap, gpu, bias, from_section: true }))
+    Ok(Some(Placed { buffer, heap, gpu, bias, kind }))
+}
+
+/// Whether the 64 KiB-aligned range `[at, at + bytes)` was previously evicted
+/// from an in-place placement on remap.
+pub(crate) fn is_churned_range(at: u64, bytes: u64) -> bool {
+    is_churned(at, bytes)
+}
+
+/// Marks 64 KiB blocks `[at, at + bytes)` in [`INPLACE_BLOCKS`] so
+/// [`title_memory_freeing`] checks port placements on remap/free as well.
+pub(crate) fn mark_port_blocks(at: u64, bytes: u64) {
+    mark_inplace_blocks(at, bytes);
+}
+
+/// Places a `PlaceKind::Port` buffer over `[start, start + len)`: prefers
+/// `OpenExistingHeapFromFileMapping` on a `SEC_COMMIT` section, with a
+/// fallback to opening our lasting section view via `OpenExistingHeapFromAddress1`
+/// if the section fell back to `SEC_RESERVE`.
+pub(crate) fn place_port(
+    device: &ID3D12Device,
+    start: u64,
+    len: u64,
+) -> Result<Option<Placed>, windows::core::Error> {
+    if let Some(placed) = place_section(device, start, len, PlaceKind::Port)? {
+        return Ok(Some(placed));
+    }
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let bias = start - at;
+    let _reading = crate::watch::title_memory_reading_in(at as usize, bytes as usize);
+    let (section, sec_offset) = {
+        let v = views();
+        let Cover::Run(section, sec_offset) = cover_in(&v.views, at as usize, bytes as usize) else {
+            return Ok(None);
+        };
+        if !sec_offset.is_multiple_of(K64 as u64) {
+            return Ok(None);
+        }
+        let committed = v.sections.iter().find(|s| s.0 == section).is_some_and(|s| s.2);
+        if committed {
+            return Ok(None);
+        }
+        (section, sec_offset)
+    };
+    let Some(beside_addr) = beside(at as usize, bytes as usize) else {
+        return Ok(None);
+    };
+    let heap = open(device, From::Part(beside_addr, bytes as usize))?;
+    let buffer = place(device, &heap, 0, bytes)?;
+    {
+        let v = views();
+        if cover_in(&v.views, at as usize, bytes as usize) != Cover::Run(section, sec_offset) {
+            return Ok(None);
+        }
+    }
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
+    Ok(Some(Placed {
+        buffer,
+        heap,
+        gpu,
+        bias,
+        kind: PlaceKind::Port,
+    }))
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -288,7 +368,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
                 STATS[4].fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            match place_section(&host.device, start, len) {
+            match place_section(&host.device, start, len, PlaceKind::Section) {
                 Ok(Some(placed)) => {
                     mark_inplace_blocks(at, bytes);
                     let slot = if window { 8 } else { 10 };
@@ -373,13 +453,17 @@ pub fn title_memory_freeing(at: usize, len: usize) {
         + STATS[2].load(Ordering::Relaxed)
         + STATS[8].load(Ordering::Relaxed)
         + STATS[10].load(Ordering::Relaxed)
+        + crate::port::active_count()
         == 0
     {
         return;
     }
-    let (gone, had_private) = crate::shadow::in_place_let_go(at as u64, len as u64);
+    let (gone, had_private, port_gone) = crate::shadow::in_place_let_go(at as u64, len as u64);
     if gone > 0 {
         STATS[7].fetch_add(gone, Ordering::Relaxed);
+    }
+    if port_gone > 0 {
+        crate::port::note_let_go(port_gone);
     }
     if had_private {
         crate::host::settle_and_bury_now();
@@ -885,7 +969,7 @@ fn hr<T>(result: &windows::core::Result<T>) -> String {
 
 /// A queue, a list and a fence of the probe's own on `device`: nothing of
 /// the host's submissions is touched.
-struct Rig {
+pub(crate) struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -905,7 +989,7 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
+    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
         // SAFETY: plain creation of objects of our own.
         unsafe {
             let queue: ID3D12CommandQueue =
@@ -950,7 +1034,7 @@ impl Rig {
     }
 
     /// What the GPU reads of `size` bytes of `resource` from `offset`.
-    fn fetch(&mut self, resource: &ID3D12Resource, offset: u64, size: usize) -> windows::core::Result<Vec<u8>> {
+    pub(crate) fn fetch(&mut self, resource: &ID3D12Resource, offset: u64, size: usize) -> windows::core::Result<Vec<u8>> {
         let back = self.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
         // SAFETY: two live buffers, the range inside both.
         self.run(|list| unsafe { list.CopyBufferRegion(&back, 0, resource, offset, size as u64) })?;
@@ -965,7 +1049,7 @@ impl Rig {
     }
 
     /// The GPU writes `bytes` at `offset` of `resource` (a copy).
-    fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
+    pub(crate) fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
         let up = self.committed(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut data = std::ptr::null_mut();
         // SAFETY: the mapping holds the buffer's bytes until unmapped.
@@ -980,7 +1064,7 @@ impl Rig {
 
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
-    fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
+    pub(crate) fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
         const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the
@@ -1532,7 +1616,7 @@ pub(crate) fn tick() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Views as the runtime tells them: a range inside one view, or over
@@ -1738,7 +1822,7 @@ mod tests {
         }
     }
 
-    fn hardware_adapter_device() -> Option<ID3D12Device> {
+    pub(crate) fn hardware_adapter_device() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::*;
         // SAFETY: plain DXGI queries and device creation on the primary hardware GPU.
