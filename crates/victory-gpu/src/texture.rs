@@ -193,7 +193,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
-    crate::resource::want_level(placed, 0);
+    crate::resource::want_all_levels(placed);
     // (C3) The card writes its host copy: no delta record of it.
     if delta::on()
         && let Some(copy) = crate::resource::made_copy(placed)

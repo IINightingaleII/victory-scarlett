@@ -18,6 +18,7 @@
 #              Needs NVIDIA's files once: run Get-NVIDIA-DLSS.cmd in this folder. Without the files, or on a card
 #              or driver without DLSS, the game's own FSR upscales and the log says why.
 # -AutoStart   presses through the start screens by itself, for a fresh start with no save
+# -TextureQuality full | high | medium | low: skips 0..3 top mips on large placed 2D world textures to save VRAM/RAM
 # -NoProbeRays the base's picture with ray tracing off: bushes, trees and palms glow violet. By default the
 #              title's light probes are activated and every ray misses, as with an empty ray-tracing
 #              structure (no cost measured); the first start after a change of this re-translates shaders.
@@ -60,6 +61,7 @@ param(
     [switch]$FrameGen,
     [switch]$NoFrameGen,
     [ValidateSet('', '0', '2', '3', '4', '5', '6')][string]$FrameGenX = '',
+    [ValidateSet('', 'full', 'high', 'medium', 'low')][string]$TextureQuality = '',
     [switch]$AutoStart,
     [switch]$NoProbeRays,
     [switch]$ProbeRays,
@@ -157,6 +159,13 @@ if ($fromFile.Contains('VICTORY_FRAMEGEN_X') -and -not $PSBoundParameters.Contai
 } elseif ($PSBoundParameters.ContainsKey('FrameGenX')) {
     $fgXFrom = 'command line'
 }
+$texQualities = @('full', 'high', 'medium', 'low')
+$texFrom = if ($PSBoundParameters.ContainsKey('TextureQuality')) { 'command line' } else { 'default' }
+if ($fromFile.Contains('VICTORY_TEXTURE_QUALITY') -and -not $PSBoundParameters.ContainsKey('TextureQuality')) {
+    $v = $fromFile['VICTORY_TEXTURE_QUALITY'].ToLowerInvariant()
+    if ($v -in $texQualities) { $TextureQuality = $v; $texFrom = 'file' }
+}
+if (-not $TextureQuality) { $TextureQuality = 'full' }
 
 $set = [ordered]@{
     VICTORY_GAME_DIR  = $Game
@@ -303,18 +312,19 @@ if ($Console -eq 'series-s') {
 # What the in-game menu saved (crates\victory-gpu\src\settings.rs): over the defaults above, under -More.
 # (CONSOLE, RAY TRACING, DLSS MODE and SERIES S RENDER SIZE were already applied, above, so a flag can still win.)
 foreach ($k in $fromFile.Keys) {
-    if ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_SETTINGS_FILE', 'VICTORY_CONSOLE', 'VICTORY_RAY_TRACING', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X') { continue }
+    if ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_SETTINGS_FILE', 'VICTORY_CONSOLE', 'VICTORY_RAY_TRACING', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_QUALITY') { continue }
     if ($fromFile[$k] -eq '') { $set.Remove($k) } else { $set[$k] = $fromFile[$k] }
 }
 $set.VICTORY_SETTINGS_FILE = $settingsFile
 if ($dlssSizeFrom -eq 'file') { $set.VICTORY_DLSS_SIZE = $dlssSize }
 foreach ($k in $More.Keys) { $set[$k] = [string]$More[$k] }
-# The resolved console, ray tracing, DLSS mode and frame generation, not the file's raw values (a command-line flag may have won).
+# The resolved console, ray tracing, DLSS mode, frame generation and texture quality, not the file's raw values.
 $set.VICTORY_CONSOLE = $Console
 $set.VICTORY_RAY_TRACING = if ($RayTracing) { '1' } else { '0' }
 if ($DLSS) { $set.VICTORY_DLSS_MODE = $DLSS } else { $set.Remove('VICTORY_DLSS_MODE') }
 $set.VICTORY_FRAMEGEN = if ($FrameGen) { '1' } else { '0' }
 if ($FrameGenX) { $set.VICTORY_FRAMEGEN_X = $FrameGenX }
+if ($TextureQuality -and $TextureQuality -ne 'full') { $set.VICTORY_TEXTURE_QUALITY = $TextureQuality } else { $set.Remove('VICTORY_TEXTURE_QUALITY') }
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 if ($DryRun) {
     Write-Host "Settings file: $settingsFile ($(if (Test-Path -LiteralPath $settingsFile -PathType Leaf) { "$($fromFile.Count) keys" } else { 'not there' }))"
@@ -322,6 +332,7 @@ if ($DryRun) {
     Write-Host ("  ray tracing = {0}   [from {1}]" -f $(if ($RayTracing) { 'on' } else { 'off' }), $rayFrom)
     Write-Host ("  DLSS mode = {0}   [from {1}]" -f $(if ($DLSS) { $DLSS } else { 'off' }), $dlssFrom)
     Write-Host ("  frame gen = {0} ({1}x)   [from {2}/{3}]" -f $(if ($FrameGen) { 'on' } else { 'off' }), $(if ($FrameGenX) { $FrameGenX } else { '2' }), $fgFrom, $fgXFrom)
+    Write-Host ("  texture quality = {0}   [from {1}]" -f $TextureQuality, $texFrom)
     $sizeShown = if ($set.Contains('VICTORY_DLSS_SIZE')) { $set['VICTORY_DLSS_SIZE'] } else { 'game' }
     $sizeFromShown = if ($More.Contains('VICTORY_DLSS_SIZE')) { '-More' } else { $dlssSizeFrom }
     Write-Host ("  Series S render size = {0}   [from {1}]" -f $sizeShown, $sizeFromShown)
@@ -341,13 +352,14 @@ if ($DryRun) {
             'VICTORY_DLSS_SIZE' { $sizeFromShown }
             'VICTORY_FRAMEGEN' { $fgFrom }
             'VICTORY_FRAMEGEN_X' { $fgXFrom }
+            'VICTORY_TEXTURE_QUALITY' { $texFrom }
             default {
                 if ($More.Contains($k)) { '-More' } elseif ($k -in 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR') { 'ignored (launcher key)' } elseif ($fromFile[$k] -eq '') { 'file (unset)' } else { 'file' }
             }
         }
         Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
     }
-    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_LEFTOVER', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS', 'VICTORY_BUFFERS_AHEAD', 'VICTORY_ALIAS_TARGETS', 'VICTORY_HEAP_SYNC_AT_SUBMIT', 'VICTORY_KNOWN_WRITES', 'VICTORY_GPU_ONLY') {
+    foreach ($k in 'VICTORY_TEXTURE_QUALITY', 'VICTORY_TEXTURE_BUDGET_MB', 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_STAGING_REST_MS', 'VICTORY_STAGING_SPARE_BLOCKS', 'VICTORY_SEND_SPARE_MB', 'VICTORY_DSTORAGE_STAGING_MB', 'VICTORY_LIST_POOL_IDLE_S', 'VICTORY_MEMORY_CARD_MB', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_LEFTOVER', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_INPLACE', 'VICTORY_INPLACE_MB', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS', 'VICTORY_BUFFERS_AHEAD', 'VICTORY_ALIAS_TARGETS', 'VICTORY_HEAP_SYNC_AT_SUBMIT', 'VICTORY_KNOWN_WRITES', 'VICTORY_GPU_ONLY') {
         Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
     }
     exit 0
@@ -385,7 +397,7 @@ if (-not $env:VICTORY_LOG_FILE) {
     $env:VICTORY_LOG_FILE = $logFile
 }
 $consoleLabel = if ($Console -eq 'series-s') { 'Series S' } else { 'Series X' }
-Write-Host ("{0} mode, {1} build, ray tracing {2}, memory hooks {3}, DLSS {4}, frame gen {5}" -f $consoleLabel, $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }), $(if ($set.Contains('VICTORY_DLSS_MODE')) { $set['VICTORY_DLSS_MODE'] } else { 'off' }), $(if ($FrameGen) { "{0}x" -f $(if ($FrameGenX) { $FrameGenX } else { '2' }) } else { 'off' }))
+Write-Host ("{0} mode, {1} build, ray tracing {2}, textures {3}, memory hooks {4}, DLSS {5}, frame gen {6}" -f $consoleLabel, $Build, $(if ($RayTracing) { 'on' } else { 'off' }), $TextureQuality, $(if ($Hooks -and -not $NoHooks) { 'on' } else { 'off' }), $(if ($set.Contains('VICTORY_DLSS_MODE')) { $set['VICTORY_DLSS_MODE'] } else { 'off' }), $(if ($FrameGen) { "{0}x" -f $(if ($FrameGenX) { $FrameGenX } else { '2' }) } else { 'off' }))
 Write-Host "Cache: $Cache"
 Write-Host "Saves: $Data"
 Write-Host "Log:   $($env:VICTORY_LOG_FILE)"

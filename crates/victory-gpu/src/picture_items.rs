@@ -93,7 +93,7 @@ const DLSS_NOTE_AS_QUALITY: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY, UNLE
 const DLSS_NOTE_ULTRA: &str = "SERIES S RENDERS 720P: ACTS AS QUALITY. WITH SERIES S RENDER SIZE FROM DLSS MODE: 540P, AS PERFORMANCE. NEEDS THE NVIDIA FILES";
 
 /// The picture rows.
-pub(crate) static ITEMS: [Item; 9] = [
+pub(crate) static ITEMS: [Item; 10] = [
     Item {
         // Not a switch of the game: the launcher reads it (its `-Console`), and the game
         // sets it at start to the console it runs as (apps/victory/src/run.rs).
@@ -252,6 +252,26 @@ pub(crate) static ITEMS: [Item; 9] = [
         warnings: &[],
         poke: Some(poke_overlay),
         read: Some(read_overlay),
+    },
+    Item {
+        var: "VICTORY_TEXTURE_QUALITY",
+        label: "TEXTURE QUALITY",
+        values: &[
+            ("full", "FULL (ORIGINAL)"),
+            ("high", "HIGH (-1 MIP)"),
+            ("medium", "MEDIUM (-2 MIPS)"),
+            ("low", "LOW (-3 MIPS)"),
+        ],
+        default: "full",
+        apply: Apply::Restart,
+        owner: Owner::Picture,
+        warnings: &[
+            ("high", "SKIPS TOP MIP OVER 256 PX: SAVES VRAM AND RAM"),
+            ("medium", "SKIPS UP TO 2 TOP MIPS: BIGGER VRAM AND RAM SAVING"),
+            ("low", "SKIPS UP TO 3 TOP MIPS: MINIMUM VRAM AND RAM"),
+        ],
+        poke: None,
+        read: None,
     },
 ];
 #[cfg(test)]

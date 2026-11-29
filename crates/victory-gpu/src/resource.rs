@@ -1337,6 +1337,98 @@ struct Hosted {
     dead: std::sync::atomic::AtomicBool,
     /// (coder K2) The free (`crate::host::moment`) whose reuse in place was last counted.
     reused_at: std::sync::atomic::AtomicU64,
+    /// Texture copy must keep all mip levels from 0 (e.g. GPU->GPU `texture::alias` target).
+    no_mip_bias: std::sync::atomic::AtomicBool,
+}
+
+/// Optional quality cap for streamed 2D placed textures (`VICTORY_TEXTURE_QUALITY`,
+/// `full` by default): `high` skips 1 top mip (>=256 px), `medium` up to 2 (>=128 px),
+/// `low` up to 3 (>=128 px). Never affects UI/tiny textures or GPU-written targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextureQuality {
+    Full,
+    High,
+    Medium,
+    Low,
+}
+
+impl TextureQuality {
+    fn from_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" | "1" => Self::High,
+            "medium" | "med" | "2" => Self::Medium,
+            "low" | "3" => Self::Low,
+            _ => Self::Full,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    fn skip_and_floor(self) -> (u32, u64) {
+        match self {
+            Self::Full => (0, 0),
+            Self::High => (1, 256),
+            Self::Medium => (2, 128),
+            Self::Low => (3, 128),
+        }
+    }
+}
+
+pub(crate) fn texture_quality() -> TextureQuality {
+    static QUALITY: std::sync::OnceLock<TextureQuality> = std::sync::OnceLock::new();
+    *QUALITY.get_or_init(|| {
+        let q = std::env::var("VICTORY_TEXTURE_QUALITY")
+            .ok()
+            .map_or(TextureQuality::Full, |v| TextureQuality::from_str(&v));
+        if q != TextureQuality::Full {
+            let (skip, floor_dim) = q.skip_and_floor();
+            tracing::info!(
+                quality = q.name(),
+                skip_mips = skip,
+                min_dim = floor_dim,
+                "texture quality cap active (VICTORY_TEXTURE_QUALITY)"
+            );
+        }
+        q
+    })
+}
+
+pub(crate) fn texture_quality_first_for(desc: &ResourceDesc, quality: TextureQuality) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    let (skip, floor_dim) = quality.skip_and_floor();
+    if skip == 0
+        || !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels <= 1
+        || desc.sample_count > 1
+    {
+        return 0;
+    }
+    let mut level = 0u32;
+    let max_mip = u32::from(desc.mip_levels).saturating_sub(1);
+    while level < skip && level < max_mip {
+        let next = level + 1;
+        let w = desc.width >> next;
+        let h = u64::from(desc.height) >> next;
+        if w.max(h) < floor_dim || w < 64 || h < 64 {
+            break;
+        }
+        level = next;
+    }
+    level
+}
+
+#[cfg(windows)]
+fn texture_quality_first(desc: &ResourceDesc) -> u32 {
+    texture_quality_first_for(desc, texture_quality())
 }
 
 /// (coder K2) Who let a host copy go: the idle sweep with no room needed, the room rule (a copy not under
@@ -1439,7 +1531,8 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    let quality = texture_quality();
+    if !held_only() || (first == 0 && quality == TextureQuality::Full) {
         return placed_bytes(desc);
     }
     type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
@@ -1451,11 +1544,15 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            let eff = first.max(texture_quality_first_for(&d, quality));
+            if eff == 0 {
+                return Some(whole);
+            }
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
-            Some(layout.bytes_from(read_from(layout, first)).min(whole))
+            Some(layout.bytes_from(read_from(layout, eff)).min(whole))
         })
     })
 }
@@ -1486,12 +1583,13 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    let min_first = if r.host.no_mip_bias.load(Relaxed) { 0 } else { texture_quality_first(&r.desc) };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_level(&r.desc, first.max(min_first)) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1501,6 +1599,16 @@ pub(crate) fn want_level(this: This, first: u32) {
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+}
+
+/// Ensures GPU-aliased targets keep all mip levels from level 0 regardless of
+/// `VICTORY_TEXTURE_QUALITY`.
+#[cfg(windows)]
+pub(crate) fn want_all_levels(this: This) {
+    if !this.is_null() {
+        resource(this).host.no_mip_bias.store(true, std::sync::atomic::Ordering::Relaxed);
+        want_level(this, 0);
     }
 }
 
@@ -1803,14 +1911,22 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             };
             crate::tiles::refused(why, footprint(&r.desc).map_or(0, |f| f.size));
         }
-        // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // The levels views show ([`held_only`]), or those kept under `VICTORY_TEXTURE_QUALITY`.
         let mut base = 0;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
+            let min_first = if r.host.no_mip_bias.load(Relaxed) {
+                0
+            } else {
+                texture_quality_first(&r.desc)
+            };
+            let first = match (wanted.min(viewed), min_first) {
+                (u32::MAX, 0) => None,
+                (u32::MAX, m) => Some(m),
+                (v, m) => Some(v.max(m)),
+            };
+            if let Some(first) = first {
                 base = base_level(&r.desc, first);
             }
         }
@@ -3825,6 +3941,7 @@ fn hand_out_resource(
             gone_by: std::sync::atomic::AtomicU8::new(0),
             dead: std::sync::atomic::AtomicBool::new(false),
             reused_at: std::sync::atomic::AtomicU64::new(0),
+            no_mip_bias: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -5724,5 +5841,37 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn texture_quality_caps_mips_above_dimension_floor() {
+        // 2048x2048 placed 2D BC7 texture with 12 mips.
+        let big = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 2048,
+            height: 2048,
+            depth_or_array_size: 1,
+            mip_levels: 12,
+            format: 98,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert_eq!(texture_quality_first_for(&big, TextureQuality::Full), 0);
+        assert_eq!(texture_quality_first_for(&big, TextureQuality::High), 1);
+        assert_eq!(texture_quality_first_for(&big, TextureQuality::Medium), 2);
+        assert_eq!(texture_quality_first_for(&big, TextureQuality::Low), 3);
+
+        // 128x128 small UI/decal stays untouched across all presets.
+        let small = ResourceDesc { width: 128, height: 128, mip_levels: 8, ..big };
+        for q in [TextureQuality::Full, TextureQuality::High, TextureQuality::Medium, TextureQuality::Low] {
+            assert_eq!(texture_quality_first_for(&small, q), 0, "{q:?}");
+        }
+
+        // Render target / depth textures (which `fills()` excludes) never skip mips.
+        let target = ResourceDesc { flags: 0x1, ..big };
+        assert_eq!(texture_quality_first_for(&target, TextureQuality::Low), 0);
     }
 }
