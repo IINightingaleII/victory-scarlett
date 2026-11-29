@@ -190,13 +190,14 @@ $set = [ordered]@{
     VICTORY_METER_THREAD = '1'; VICTORY_MEMORY_MAP = '0'
 
     # System RAM trims & zero-copy heaps: faster staging reuse/packing, idle host lists let go, windows let go on unmap,
-    # zero-copy private heaps (VICTORY_INPLACE=1), and zero-copy 32-bit arena (VICTORY_PORT_CONSTANTS=1).
+    # zero-copy private heaps (VICTORY_INPLACE=1).
     # VICTORY_POOL_INPLACE=0 keeps physical page-pool sections on SEC_RESERVE so WDDM does not pin the streaming pool
     # and VICTORY_POOL_DISCARD=1 continues returning freed pages to Windows physical RAM.
+    # VICTORY_PORT_CONSTANTS=0 keeps the hot 174 MB 32-bit arena in local card VRAM (L0 port reads over PCIe cost ~60-120 ms/frame GPU time).
     # (VICTORY_WINDOW_KB=1024 / VICTORY_WINDOW_TAILS=1 / VICTORY_SEND_SPARE_MB=128 cost frame rate: left out)
     VICTORY_LIST_POOL_IDLE_S = '10'; VICTORY_STAGING_REST_MS = '250'; VICTORY_STAGING_PACK = '1'
     VICTORY_WINDOW_UNMAP = '1'
-    VICTORY_INPLACE = '1'; VICTORY_POOL_INPLACE = '0'; VICTORY_PORT_CONSTANTS = '1'
+    VICTORY_INPLACE = '1'; VICTORY_POOL_INPLACE = '0'; VICTORY_PORT_CONSTANTS = '0'
 
     # Refresh contention: exact sub-range page refreshes, narrow write flushes, unchanged root arguments left out.
     # (VICTORY_GUARD_REST=15000 / VICTORY_BIND_SAME / VICTORY_LIST_BATCH cost frame rate: left out)
