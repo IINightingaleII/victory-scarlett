@@ -218,6 +218,12 @@ $set = [ordered]@{
     VICTORY_MAP_DEFER = '1'; VICTORY_REMAP_SAME = '1'
     VICTORY_DSTORAGE_WORKERS = 'physical'; VICTORY_KEEP_FREED = '0'
 }
+$cpus = [Environment]::ProcessorCount
+if ($cpus -ge 24) {
+    $set.VICTORY_THIN_THREADS = '12'; $set.VICTORY_UNDER_THREADS = '8'; $set.VICTORY_LAND_THREADS = '8'
+} elseif ($cpus -ge 16) {
+    $set.VICTORY_THIN_THREADS = '12'; $set.VICTORY_UNDER_THREADS = '8'; $set.VICTORY_LAND_THREADS = '6'
+}
 if ($Hooks -and -not $NoHooks) {
     # The memory hooks
     $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1'

@@ -113,10 +113,12 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     // A reservation of 64 KiB pages takes physical pages later
     // (`XMemMapPhysicalPages`); on the host only a placeholder can.
+    // Some callers reserve with `MEM_RESERVE_PLACEHOLDER` directly without
+    // passing `PAGES_64K`.
     // shortcut: committing part of such a reservation later would fail
     // (the title's 23 calls never do); replace that part of the
     // placeholder then.
-    let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    let placeholder = (kind & PAGES_64K == PAGES_64K || kind & MEM_RESERVE_PLACEHOLDER != 0) && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
@@ -5481,5 +5483,33 @@ mod tests {
         // SAFETY: releases placeholders freed by the test.
         unsafe { free_title_virtual(base as *mut c_void, 0, MEM_RELEASE) };
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn xmem_virtual_alloc_registers_direct_placeholder_low_reservation() {
+        if !port_constants_on() {
+            return;
+        }
+        let size = 16 * MIB;
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        let base = at as usize;
+        assert_ne!(base, 0);
+        assert!(base < (1usize << 32), "expected < 4 GiB allocation, got {base:#x}");
+        {
+            let res = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                res.iter().any(|r| r.base == base && r.len == size),
+                "direct MEM_RESERVE_PLACEHOLDER should register low reservation"
+            );
+        }
+        forget_low_reservation(base, size);
+        // SAFETY: releases the placeholder owned by this test.
+        unsafe { free_title_virtual(at, 0, MEM_RELEASE) };
     }
 }
