@@ -182,7 +182,7 @@ $set = [ordered]@{
 
     # Submit-thread flight waits, refresh spreading, card-copy tracking, and shared 64 KiB texture pages
     # (VICTORY_PAGE_MIGRATE stays off)
-    VICTORY_FILL_FROM_PLACED = '1'; VICTORY_PLACED_ORDER = '1'
+    VICTORY_FILL_FROM_PLACED = '1'; VICTORY_FILL_FROM_PLACED_OWN = '1'; VICTORY_PLACED_ORDER = '1'
     VICTORY_CARD_LISTS = '1'; VICTORY_CHUNK_FINAL = '1'
     VICTORY_PREPARE_WIDE = '1'; VICTORY_UNDER_FUSED = '1'
     VICTORY_PAGE_POOL = '1'

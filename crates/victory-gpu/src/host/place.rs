@@ -354,22 +354,67 @@ mod tests {
         );
         drop((card, pc));
     }
+
+    #[test]
+    fn shader_owned_placed_copy_redirects_unblocked_fill() {
+        let mut r = super::Redirector::new(true, false);
+        r.on_placed(0x2000, 0x1000, 0x400, false, false, false);
+        assert_eq!(r.on_fill(0x2100, 0x80, false, |_, _| false), Some(0x1100));
+
+        let mut off = super::Redirector::new(false, false);
+        off.on_placed(0x2000, 0x1000, 0x400, false, false, false);
+        assert_eq!(off.on_fill(0x2100, 0x80, false, |_, _| false), None);
+    }
+
+    #[test]
+    fn shader_owned_placed_copy_with_blocked_source_requires_card_steps() {
+        let mut blocked = super::Redirector::new(true, false);
+        blocked.on_placed(0x2000, 0x1000, 0x400, false, false, true);
+        assert_eq!(blocked.on_fill(0x2000, 0x100, true, |_, _| true), None);
+
+        let mut card = super::Redirector::new(true, true);
+        card.on_placed(0x2000, 0x1000, 0x400, false, false, true);
+        assert_eq!(card.on_fill(0x2000, 0x100, false, |_, _| true), None);
+        assert_eq!(card.on_fill(0x2000, 0x100, true, |_, _| true), Some(0x1000));
+    }
+
+    #[test]
+    fn chained_overlap_copy_and_run_prevent_stale_redirection() {
+        let mut r = super::Redirector::new(true, true);
+        // Chained placed copies (0x1000 -> 0x2000, then 0x2000 -> 0x3000) cannot redirect twice.
+        r.on_placed(0x2000, 0x1000, 0x400, false, false, false);
+        r.on_placed(0x3000, 0x2000, 0x400, false, false, false);
+        assert_eq!(r.on_fill(0x3000, 0x40, false, |_, _| false), None);
+
+        // Self-overlapping placed copy is skipped.
+        r.on_run();
+        assert_eq!(r.on_fill(0x2000, 0x40, false, |_, _| false), None);
+        r.on_placed(0x4100, 0x4000, 0x200, false, false, false);
+        assert_eq!(r.on_fill(0x4100, 0x40, false, |_, _| false), None);
+
+        // Intervening copy to either dst or src invalidates redirection.
+        r.on_placed(0x6000, 0x5000, 0x400, false, false, false);
+        r.on_copy(0x5080, 0x40);
+        assert_eq!(r.on_fill(0x6000, 0x40, false, |_, _| false), None);
+
+        r.on_placed(0x8000, 0x7000, 0x400, false, false, false);
+        r.on_copy(0x8100, 0x40);
+        assert_eq!(r.on_fill(0x8000, 0x40, false, |_, _| false), None);
+    }
 }
 
 /// (Coder W) `VICTORY_FILL_FROM_PLACED`: 0 off, 1 on, 2 verify.
 ///
 /// A fill of upload memory that reads the destination of a copy at its place earlier in the
 /// submission waited for every flight that may write that destination or the copy's source
-/// ([`Waits::ForReaders`], `blocked_by`): run-192 had 3-6 ms a frame of such waits, all fills
-/// of a few hundred bytes behind copies of the same size. Where the copy takes its source on
-/// the CPU (`from`: no flight writes the source), the bytes the destination holds right after
-/// the copy are the source's as the copy reads them at submission, whatever the flights put
-/// there before. So a fill that reads only bytes that copy wrote, with no step between them
-/// writing those bytes or the copy's source (a buffer copy, another copy at its place, a step
-/// of ours ends the look), reads the copy's source instead: the same bytes, no wait. With
-/// `verify` the fills are left as they are (the wait stands) and, once they are done, the
-/// bytes they read are compared with what the other source holds: differing bytes are
-/// counted (must be 0).
+/// ([`Waits::ForReaders`], `blocked_by`). Where the copy takes its source on the CPU
+/// (`from`: no flight writes the source), or from a host copy where redirection is allowed
+/// (`VICTORY_FILL_FROM_PLACED_OWN`), the bytes the destination holds right after the copy are the
+/// source's as of that copy. So a fill that reads only bytes that copy wrote, with no intervening
+/// write to those bytes or the copy's source and no chain of placed copies, reads the copy's source
+/// instead: the same bytes, without waiting on `dst` flights. With `verify` the fills are left as
+/// they are (the wait stands) and, once they are done, the bytes they read are compared with what
+/// the other source holds: differing bytes are counted (must be 0).
 pub(super) fn fill_from_placed() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_FILL_FROM_PLACED").as_deref().map(str::trim) {
@@ -377,6 +422,77 @@ pub(super) fn fill_from_placed() -> u8 {
         Ok("verify") => 2,
         _ => 0,
     })
+}
+
+/// Whether fills behind a shader-owned placed copy (`from.is_none()`) may redirect to its
+/// source (`VICTORY_FILL_FROM_PLACED_OWN`, default `1`; set `0` to limit redirection to CPU-source
+/// placed copies).
+pub(super) fn fill_from_placed_own() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FROM_PLACED_OWN").is_none_or(|v| v != "0"))
+}
+
+fn meets(a: usize, b: usize, c: usize, d: usize) -> bool {
+    a < d && c < b
+}
+
+struct Redirector {
+    own_ok: bool,
+    card_steps_ok: bool,
+    /// `(dst, src, len)` of placed copies whose source can supply later fills.
+    known: Vec<(usize, usize, usize)>,
+    /// `(dst_start, dst_end)` of all placed copies since the last `Step::Run`.
+    placed_dsts: Vec<(usize, usize)>,
+}
+
+impl Redirector {
+    fn new(own_ok: bool, card_steps_ok: bool) -> Self {
+        Self {
+            own_ok,
+            card_steps_ok,
+            known: Vec::new(),
+            placed_dsts: Vec::new(),
+        }
+    }
+
+    fn on_run(&mut self) {
+        self.known.clear();
+        self.placed_dsts.clear();
+    }
+
+    fn on_copy(&mut self, dst: usize, len: usize) {
+        self.known.retain(|&(d, s, l)| !meets(d, d + l, dst, dst + len) && !meets(s, s + l, dst, dst + len));
+    }
+
+    fn on_placed(
+        &mut self,
+        dst: usize,
+        src: usize,
+        len: usize,
+        has_cpu_from: bool,
+        waits_yes: bool,
+        src_read_blocked: bool,
+    ) {
+        let end = dst + len;
+        self.known.retain(|&(d, s, l)| !meets(d, d + l, dst, end) && !meets(s, s + l, dst, end));
+        let chained = self.placed_dsts.iter().any(|&(a, b)| meets(a, b, src, src + len));
+        let self_overlap = meets(dst, end, src, src + len);
+        let can_redirect = if has_cpu_from {
+            !waits_yes
+        } else {
+            self.own_ok && !self_overlap && !chained && (!src_read_blocked || self.card_steps_ok)
+        };
+        if can_redirect {
+            self.known.push((dst, src, len));
+        }
+        self.placed_dsts.push((dst, end));
+    }
+
+    fn on_fill(&self, at: usize, n: usize, has_card_to: bool, is_read_blocked: impl FnOnce(usize, usize) -> bool) -> Option<usize> {
+        let &(d, s, _) = self.known.iter().rev().find(|&&(d, _, l)| d <= at && at + n <= d + l)?;
+        let from = s + (at - d);
+        (!is_read_blocked(from, n) || (self.card_steps_ok && has_card_to)).then_some(from)
+    }
 }
 
 /// [`fill_from_placed`]'s counters since the start: fills redirected (or found redirectable),
@@ -395,32 +511,24 @@ pub(super) fn redirect_fills(runs: &[&HostList], written: &[(usize, usize)]) {
     if mode == 0 || written.is_empty() {
         return;
     }
-    // Copies at their place seen so far whose bytes are known at submission: (dst, src, len).
-    let mut known: Vec<(usize, usize, usize)> = Vec::new();
-    let meets = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
+    let mut redirector = Redirector::new(fill_from_placed_own(), card_steps::stage() >= 1 && super::relay_exact());
     for list in runs {
         let mut deferred = list.deferred();
         for step in deferred.copies.iter_mut() {
-            // What title memory this step writes, if any.
-            let wrote = match step {
-                Step::Run(_) => {
-                    known.clear();
-                    continue;
-                }
-                &mut Step::Copy(dst, _, len) => Some((dst, len)),
-                Step::Placed(p) => {
-                    let w = (p.dst, p.len);
-                    // (A newer one over the same bytes stands from here.)
-                    known.retain(|&(d, s, l)| !meets(d, d + l, w.0, w.0 + w.1) && !meets(s, s + l, w.0, w.0 + w.1));
-                    if p.from.is_some() && !matches!(p.waits(written), Waits::Yes) {
-                        known.push((p.dst, p.src, p.len));
-                    }
-                    continue;
-                }
-                Step::Fill(_, src, len, _) => {
+            match step {
+                Step::Run(_) => redirector.on_run(),
+                &mut Step::Copy(dst, _, len) => redirector.on_copy(dst, len),
+                Step::Placed(p) => redirector.on_placed(
+                    p.dst,
+                    p.src,
+                    p.len,
+                    p.from.is_some(),
+                    matches!(p.waits(written), Waits::Yes),
+                    super::read_blocked(written, p.src, p.len),
+                ),
+                Step::Fill(_, src, len, to) => {
                     let (at, n) = (*src, *len);
-                    if let Some(&(d, s, _)) = known.iter().rev().find(|&&(d, _, l)| d <= at && at + n <= d + l) {
-                        let from = s + (at - d);
+                    if let Some(from) = redirector.on_fill(at, n, to.is_some(), |f, m| super::read_blocked(written, f, m)) {
                         FROM_PLACED[0].fetch_add(1, Relaxed);
                         FROM_PLACED[1].fetch_add(n as u64, Relaxed);
                         if mode == 1 {
@@ -429,12 +537,8 @@ pub(super) fn redirect_fills(runs: &[&HostList], written: &[(usize, usize)]) {
                             TO_CHECK.with_borrow_mut(|c| c.push((at, from, n)));
                         }
                     }
-                    None
                 }
-                _ => None,
-            };
-            if let Some((w, n)) = wrote {
-                known.retain(|&(d, s, l)| !meets(d, d + l, w, w + n) && !meets(s, s + l, w, w + n));
+                _ => {}
             }
         }
     }

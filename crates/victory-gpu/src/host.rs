@@ -3361,7 +3361,7 @@ fn log_blame(frames: f64) {
 }
 
 /// Whether flights that write `written` stop a read of `len` bytes at `src`.
-fn read_blocked(written: &[(usize, usize)], src: usize, len: usize) -> bool {
+pub(super) fn read_blocked(written: &[(usize, usize)], src: usize, len: usize) -> bool {
     touches(written, src, src + len) && !fill_is_titles(src, len)
 }
 
@@ -3449,7 +3449,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     if count && !placed.is_empty() {
         // (Coder W) Named, as the other waits for what is read are.
         if let Some((kind, at, len)) = place::read_by_who(runs, placed.clone()) {
-            blame(kind, &placed, at, len);
+            blame(kind, written, at, len);
         }
     }
     (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
