@@ -262,9 +262,10 @@ if (-not $NoHooks) {
     }
 }
 if (-not $RayTracing) {
-    # Indirect bounce stand-in for dark interiors when RT is off (drops stale probe leftover hue by default)
+    # Indirect bounce stand-in for dark interiors and nighttime when RT is off (keep capped leftover up to 2x; magenta/violet garbage is still filtered)
     $set.VICTORY_AMBIENT = '0.8'
     $set.VICTORY_AMBIENT_AIR = '1.5'
+    $set.VICTORY_AMBIENT_LEFTOVER = '2'
     if (-not $NoProbeRays) { $set.VICTORY_PROBE_RAYS = '1' }
 } else {
     $set.VICTORY_BVH_BUILDER = '1'
@@ -346,7 +347,7 @@ if ($DryRun) {
         }
         Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
     }
-    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS', 'VICTORY_BUFFERS_AHEAD', 'VICTORY_ALIAS_TARGETS', 'VICTORY_HEAP_SYNC_AT_SUBMIT', 'VICTORY_KNOWN_WRITES', 'VICTORY_GPU_ONLY') {
+    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_LEFTOVER', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS', 'VICTORY_BUFFERS_AHEAD', 'VICTORY_ALIAS_TARGETS', 'VICTORY_HEAP_SYNC_AT_SUBMIT', 'VICTORY_KNOWN_WRITES', 'VICTORY_GPU_ONLY') {
         Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
     }
     exit 0
