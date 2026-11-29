@@ -216,15 +216,13 @@ $set = [ordered]@{
     VICTORY_SPANS_QUICK = '1'; VICTORY_SWEEP_ASIDE = '1'
     VICTORY_PIPELINE_BOOK = '1'
 
-    # Remap & worker trims (F11 / Alt+Enter toggles borderless fullscreen for Independent Flip)
+    # Remap & worker trims (F11 / Alt+Enter toggles borderless fullscreen for Independent Flip).
+    # Pre-allocating 4096 64 KiB card+shared buffers consumed 256 MB RAM + 256 MB VRAM with 0 taken at boot,
+    # triggering 8 GB VRAM texture evictions; leave VICTORY_BUFFERS_AHEAD off by default.
+    # Keep default worker thread counts (8/6/4) rather than 12/8/6 to avoid guards-lock oversubscription on 16-CPU hosts.
     VICTORY_MAP_DEFER = '1'; VICTORY_REMAP_SAME = '1'
     VICTORY_DSTORAGE_WORKERS = 'physical'; VICTORY_KEEP_FREED = '0'
-}
-$cpus = [Environment]::ProcessorCount
-if ($cpus -ge 24) {
-    $set.VICTORY_THIN_THREADS = '12'; $set.VICTORY_UNDER_THREADS = '8'; $set.VICTORY_LAND_THREADS = '8'
-} elseif ($cpus -ge 16) {
-    $set.VICTORY_THIN_THREADS = '12'; $set.VICTORY_UNDER_THREADS = '8'; $set.VICTORY_LAND_THREADS = '6'
+    VICTORY_BUFFERS_AHEAD = '0'
 }
 if ($Hooks -and -not $NoHooks) {
     # The memory hooks
