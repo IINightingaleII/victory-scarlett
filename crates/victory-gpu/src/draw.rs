@@ -693,22 +693,55 @@ enum EntryMemo {
 /// host copy as it was (another copy, made since, is another entry: its first
 /// use in the list registers it, `HostList::transition`); or a texture placed
 /// in memory, found by the view's memory (`placed_texture`), and its copy.
+/// Immutable read-only SRVs (`flags & 0x7 == 0`, non-depth, non-aliased) use
+/// `RoTexture`/`RoPlaced` keyed to `HostList::ro_tex_epoch`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Seen {
     Nothing,
     Texture(usize, usize),
     Placed(usize, usize),
+    RoTexture(usize, usize),
+    RoPlaced(usize, usize),
+}
+
+impl Seen {
+    fn is_ro_tex(self) -> bool {
+        matches!(self, Self::RoTexture(..) | Self::RoPlaced(..))
+    }
+}
+
+fn copy_info(r: usize) -> (usize, bool) {
+    crate::resource::made_copy(r as This)
+        .map_or((0, false), |c| (std::sync::Arc::as_ptr(&c) as usize, c.flags() & 0x7 == 0))
 }
 
 fn copy_of(r: usize) -> usize {
-    crate::resource::made_copy(r as This).map_or(0, |c| std::sync::Arc::as_ptr(&c) as usize)
+    copy_info(r).0
+}
+
+fn ro_tex_epoch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RO_TEX_EPOCH").is_none_or(|v| v != "0"))
+}
+
+fn entry_epoch_matches(stored: u64, epoch: u64, ro_epoch: u64, seen: Seen) -> bool {
+    stored == if seen.is_ro_tex() { ro_epoch } else { epoch }
 }
 
 /// What an entry of `view` is remembered with ([`Seen`]); `None`: not at all.
-fn memo_copy(view: &crate::descriptor::View) -> Option<Seen> {
+fn memo_copy(view: &crate::descriptor::View, kind: ResourceType, depth: bool) -> Option<Seen> {
     use crate::descriptor::View;
-    let texture = |r: usize| -> Option<(usize, usize)> {
-        if crate::resource::buffer_bytes(r as This).is_some() { None } else { Some((r, copy_of(r))) }
+    let classify = |r: usize, placed: bool, ro_ok: bool| -> Seen {
+        if crate::resource::buffer_bytes(r as This).is_some() {
+            return Seen::Nothing;
+        }
+        let (ptr, is_ro) = copy_info(r);
+        match (placed, ro_ok && ptr != 0 && is_ro) {
+            (false, true) => Seen::RoTexture(r, ptr),
+            (false, false) => Seen::Texture(r, ptr),
+            (true, true) => Seen::RoPlaced(r, ptr),
+            (true, false) => Seen::Placed(r, ptr),
+        }
     };
     // A view in another format over a texture the card writes: its texels
     // are copied in when the source was written since the last copy
@@ -725,11 +758,14 @@ fn memo_copy(view: &crate::descriptor::View) -> Option<Seen> {
     {
         return None;
     }
+    let allow_ro = kind == ResourceType::Srv && !depth && ro_tex_epoch_on();
     match view {
-        View::Shader(r, _) | View::Unordered(r, _, _) => Some(texture(*r).map_or(Seen::Nothing, |(r, c)| Seen::Texture(r, c))),
+        View::Shader(r, _) => Some(classify(*r, false, allow_ro)),
+        View::Unordered(r, _, _) => Some(classify(*r, false, false)),
         View::Constant(..) => Some(Seen::Nothing),
         View::Placed(..) => match crate::descriptor::host::placed_texture(view) {
-            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => Some(texture(r).map_or(Seen::Nothing, |(r, c)| Seen::Placed(r, c))),
+            Some(View::Shader(r, _)) => Some(classify(r, true, allow_ro)),
+            Some(View::Unordered(r, _, _)) => Some(classify(r, true, false)),
             Some(_) => None,
             // A buffer in memory (its refresh is the list's), or unordered
             // access to memory, which `readable` brings nothing for.
@@ -743,8 +779,8 @@ fn memo_copy(view: &crate::descriptor::View) -> Option<Seen> {
 fn copy_stands(seen: Seen, handle: u64) -> bool {
     match seen {
         Seen::Nothing => true,
-        Seen::Texture(r, copy) => copy_of(r) == copy,
-        Seen::Placed(r, copy) => crate::descriptor::view(handle).is_some_and(|view| {
+        Seen::Texture(r, copy) | Seen::RoTexture(r, copy) => copy_of(r) == copy,
+        Seen::Placed(r, copy) | Seen::RoPlaced(r, copy) => crate::descriptor::view(handle).is_some_and(|view| {
             matches!(
                 crate::descriptor::host::placed_texture(&view),
                 Some(crate::descriptor::View::Shader(p, _) | crate::descriptor::View::Unordered(p, _, _)) if p == r
@@ -5262,13 +5298,14 @@ impl State {
         let tested = TESTED_DEPTH.get();
         let key = (handle, bytes, kind, STORES.get(), tested.0);
         let epoch = list.epoch();
+        let ro_epoch = list.ro_tex_epoch();
         memo_count(0);
         let (hit, depth_hit) = match self.entry_memo.get(&key) {
             None => {
                 memo_count(9);
                 (false, false)
             }
-            Some(&(e, _, _)) if e != epoch => {
+            Some(&(e, _, seen)) if !entry_epoch_matches(e, epoch, ro_epoch, seen) => {
                 memo_count(10);
                 (false, false)
             }
@@ -5323,9 +5360,14 @@ impl State {
         if self.entry_memo.len() >= 1 << 16 {
             self.entry_memo.clear();
         }
-        match view.and_then(memo_copy) {
+        match view.and_then(|v| memo_copy(v, key.2, depth)) {
             Some(seen) => {
-                self.entry_memo.insert(key, (list.epoch(), depth, seen));
+                let stored_epoch = if seen.is_ro_tex() {
+                    list.ro_tex_epoch()
+                } else {
+                    list.epoch()
+                };
+                self.entry_memo.insert(key, (stored_epoch, depth, seen));
             }
             None => {
                 memo_count(12);
@@ -7414,8 +7456,9 @@ mod record_hash_tests {
 #[cfg(test)]
 mod slot_mask_tests {
     use super::{
-        SlotMask, TablePlan, apply_half_mask, below_mask, bit, early_textures_needed, mask_and,
-        mask_count, mask_diff, mask_indices, named_need_with_half, set_bit, set_inline_bit,
+        Seen, SlotMask, TablePlan, apply_half_mask, below_mask, bit, early_textures_needed,
+        entry_epoch_matches, mask_and, mask_count, mask_diff, mask_indices,
+        named_need_with_half, set_bit, set_inline_bit,
     };
     use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -7500,5 +7543,20 @@ mod slot_mask_tests {
         assert!(!early_textures_needed(102, 100, false));
         assert!(early_textures_needed(103, 100, false));
         assert!(early_textures_needed(100, 100, true));
+    }
+
+    #[test]
+    fn ro_tex_seen_entries_stay_valid_across_general_epoch_bumps() {
+        for ro in [Seen::RoTexture(1, 2), Seen::RoPlaced(1, 2)] {
+            assert!(ro.is_ro_tex());
+            assert!(entry_epoch_matches(10, 10, 10, ro));
+            assert!(entry_epoch_matches(10, 99, 10, ro));
+            assert!(!entry_epoch_matches(10, 10, 11, ro));
+        }
+        for general in [Seen::Nothing, Seen::Texture(1, 2), Seen::Placed(1, 2)] {
+            assert!(!general.is_ro_tex());
+            assert!(entry_epoch_matches(10, 10, 99, general));
+            assert!(!entry_epoch_matches(10, 11, 10, general));
+        }
     }
 }

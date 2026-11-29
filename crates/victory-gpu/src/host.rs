@@ -1460,6 +1460,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Invariant across RTV/DSV/UAV barriers and normal buffer updates; bumped
+    /// only when the list resets or a read-only (`flags & 0x7 == 0`) texture
+    /// changes host state ([`HostList::changed_ro_tex`]).
+    ro_tex_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4638,6 +4642,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                ro_tex_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6963,6 +6968,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.changed_something();
+        self.changed_ro_tex();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -7034,6 +7040,14 @@ impl HostList {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
+    /// Bumps the list's read-only texture epoch (`ro_tex_epoch`). Called only
+    /// on list reset or when an immutable (`flags & 0x7 == 0`) host texture
+    /// changes resource state, so RTV/DSV/UAV transitions do not invalidate
+    /// read-only texture memo entries.
+    pub(crate) fn changed_ro_tex(&self) {
+        self.ro_tex_epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
     /// (Fox T, `VICTORY_BIND_SAME=verify`) How many deferred steps the list
     /// has queued.
     pub(crate) fn deferred_steps(&self) -> usize {
@@ -7043,6 +7057,11 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// See [`HostList::changed_ro_tex`].
+    pub(crate) fn ro_tex_epoch(&self) -> u64 {
+        self.ro_tex_epoch.load(Ordering::Relaxed)
     }
 
     /// Whether any deferred steps or texture state transitions have been
@@ -7065,19 +7084,26 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = legal_for(copy.flags(), wanted);
+        let flags = copy.flags();
+        let wanted = legal_for(flags, wanted);
         let aliased_rt = copy.aliased_rt;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
+                if ro_tex_transition_invalidates(flags, true, 0, wanted) {
+                    self.changed_ro_tex();
+                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    if ro_tex_transition_invalidates(flags, false, before, wanted) {
+                        self.changed_ro_tex();
+                    }
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -7109,8 +7135,12 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
+        let flags = copy.flags();
+        let wanted = legal_for(flags, wanted);
         self.changed_something();
+        if flags & 0x7 == 0 {
+            self.changed_ro_tex();
+        }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -12383,6 +12413,49 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+/// Whether a [`HostList::transition`] on a host texture with resource `flags`
+/// should invalidate `ro_tex_epoch`. Mutable textures (`flags & 0x7 != 0`:
+/// RTV/DSV/UAV) and a first-time read-only transition to `SHADER_RESOURCE`
+/// keep `ro_tex_epoch` unchanged.
+fn ro_tex_transition_invalidates(flags: u32, vacant: bool, before: u32, wanted: u32) -> bool {
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    if flags & 0x7 != 0 {
+        return false;
+    }
+    if vacant {
+        wanted != SHADER_RESOURCE
+    } else {
+        before != wanted
+    }
+}
+
+#[cfg(test)]
+mod ro_tex_epoch_tests {
+    use super::ro_tex_transition_invalidates;
+
+    #[test]
+    fn mutable_textures_never_invalidate_ro_tex_epoch() {
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        const COPY_DEST: u32 = 0x400;
+        for flags in [0x1u32, 0x2, 0x4, 0x5] {
+            assert!(!ro_tex_transition_invalidates(flags, true, 0, SHADER_RESOURCE));
+            assert!(!ro_tex_transition_invalidates(flags, true, 0, COPY_DEST));
+            assert!(!ro_tex_transition_invalidates(flags, false, SHADER_RESOURCE, COPY_DEST));
+        }
+    }
+
+    #[test]
+    fn read_only_texture_invalidates_only_on_non_srv_or_state_change() {
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        const COPY_DEST: u32 = 0x400;
+        assert!(!ro_tex_transition_invalidates(0, true, 0, SHADER_RESOURCE));
+        assert!(ro_tex_transition_invalidates(0, true, 0, COPY_DEST));
+        assert!(!ro_tex_transition_invalidates(0, false, SHADER_RESOURCE, SHADER_RESOURCE));
+        assert!(ro_tex_transition_invalidates(0, false, SHADER_RESOURCE, COPY_DEST));
+        assert!(ro_tex_transition_invalidates(0, false, COPY_DEST, SHADER_RESOURCE));
     }
 }
 
