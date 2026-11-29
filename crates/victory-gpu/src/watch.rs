@@ -3096,11 +3096,15 @@ pub(crate) fn change_over() {
     if now.is_multiple_of(2) {
         return;
     }
+    for _ in 0..16 {
+        if changes() != now {
+            return;
+        }
+        std::hint::spin_loop();
+    }
     let started = std::time::Instant::now();
     while changes() == now && started.elapsed().as_millis() < 2 {
-        for _ in 0..50 {
-            std::hint::spin_loop();
-        }
+        std::thread::yield_now();
     }
 }
 
@@ -3114,7 +3118,7 @@ fn change_done() -> u64 {
             return now;
         }
         tries += 1;
-        if tries < 100 {
+        if tries < 16 {
             std::hint::spin_loop();
             continue;
         }
@@ -3122,7 +3126,7 @@ fn change_done() -> u64 {
             return now;
         }
         // SAFETY: gives the processor to another thread.
-        unsafe { windows_sys::Win32::System::Threading::Sleep(u32::from(tries > 200)) };
+        unsafe { windows_sys::Win32::System::Threading::Sleep(u32::from(tries > 64)) };
     }
 }
 

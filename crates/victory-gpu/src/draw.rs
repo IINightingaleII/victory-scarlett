@@ -46,6 +46,9 @@ struct TableGroup {
     /// list names, sorted; `None`: any (read at a computed place, picked by a
     /// root constant, or not known).
     named: Option<Vec<u32>>,
+    /// Precomputed 256-slot bitmask for `named` descriptors `< 256`, enabling
+    /// zero-allocation O(1) bitwise checks in `State::tables`.
+    named_mask_256: Option<[u64; 4]>,
 }
 
 impl TablePlan {
@@ -68,6 +71,7 @@ impl TablePlan {
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
                 named: None,
+                named_mask_256: None,
             })
             .collect();
         let mut direct = Vec::new();
@@ -99,6 +103,15 @@ impl TablePlan {
                 named.sort_unstable();
                 named.dedup();
                 group.indexed.is_empty().then_some(named)
+            });
+            group.named_mask_256 = group.named.as_deref().map(|named| {
+                let mut mask = [0u64; 4];
+                for &k in named {
+                    if k < 256 {
+                        set_inline_bit(&mut mask, k);
+                    }
+                }
+                mask
             });
         }
         Self { groups, direct }
@@ -367,6 +380,22 @@ const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Last frame index that ran a full bindless `heap_textures` sweep via
+/// [`State::heap_buffers`]. Used to skip redundant non-bake `early_textures`
+/// passes during active world frames.
+static LAST_HEAP_BUFFER_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the non-bake `early_textures` pass should run on `frame` given the
+/// most recent active-world bindless heap sweep (`last_heap_frame`).
+fn early_textures_needed(frame: u64, last_heap_frame: u64, force_active: bool) -> bool {
+    force_active || last_heap_frame == u64::MAX || frame.saturating_sub(last_heap_frame) > 2
+}
+
+fn early_textures_active() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_TEXTURES_ACTIVE").is_some_and(|v| v == "1"))
+}
 
 /// Whether a buffer range a shader names through an unordered access view
 /// is given to shaders as written (snapshot before the submission, compare
@@ -1235,6 +1264,74 @@ fn set_bit(bits: &mut [u64], k: u32) {
     if let Some(w) = bits.get_mut((k / 64) as usize) {
         *w |= 1 << (k % 64);
     }
+}
+
+/// Bitmask covering descriptor indices `0..n.min(256)`.
+fn below_mask(n: u32) -> [u64; 4] {
+    let clamped = n.min(256) as usize;
+    let full = clamped / 64;
+    let rem = clamped % 64;
+    let mut m = [0u64; 4];
+    for word in &mut m[..full] {
+        *word = u64::MAX;
+    }
+    if rem != 0 {
+        m[full] = (1u64 << rem) - 1;
+    }
+    m
+}
+
+fn set_inline_bit(mask: &mut [u64; 4], k: u32) {
+    if k < 256 {
+        mask[(k / 64) as usize] |= 1u64 << (k % 64);
+    }
+}
+
+fn mask_and(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+}
+
+fn mask_diff(need: [u64; 4], built: [u64; 4]) -> [u64; 4] {
+    [
+        need[0] & !built[0],
+        need[1] & !built[1],
+        need[2] & !built[2],
+        need[3] & !built[3],
+    ]
+}
+
+fn mask_count(mask: [u64; 4]) -> u64 {
+    u64::from(
+        mask[0].count_ones() + mask[1].count_ones() + mask[2].count_ones() + mask[3].count_ones(),
+    )
+}
+
+/// Extracts all set bit indices from `mask` in ascending order without heap allocation.
+fn mask_indices(mask: [u64; 4], out: &mut [u32; 256]) -> usize {
+    let mut len = 0usize;
+    for (word_idx, mut word) in mask.into_iter().enumerate() {
+        let base = (word_idx as u32) * 64;
+        while word != 0 {
+            let bit_idx = word.trailing_zeros();
+            out[len] = base + bit_idx;
+            len += 1;
+            word &= word - 1;
+        }
+    }
+    len
+}
+
+fn apply_half_mask(mut mask: [u64; 4], half: &[(u8, u32)], slot: u8, n: u32) -> [u64; 4] {
+    let limit = n.min(256);
+    for &(s, at) in half {
+        if s == slot {
+            let k = at / 8;
+            if k < limit {
+                set_inline_bit(&mut mask, k);
+            }
+        }
+    }
+    mask
 }
 
 /// (`VICTORY_TABLE_NAMED_ONLY`) 0 slots left as they are (verify: would
@@ -3382,6 +3479,7 @@ impl State {
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
         let _ = self.heap_textures(list, heap, host, None);
+        LAST_HEAP_BUFFER_FRAME.store(frame, Ordering::Relaxed);
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -3918,6 +4016,9 @@ impl State {
             return;
         }
         let budget = if first && early_ms > 0 {
+            if !early_textures_needed(frame, LAST_HEAP_BUFFER_FRAME.load(Ordering::Relaxed), early_textures_active()) {
+                return;
+            }
             (early_ms, 64 << 20)
         } else {
             return;
@@ -5457,46 +5558,79 @@ impl State {
                 // (Fox T, `VICTORY_TABLE_NAMED_ONLY`) Slots this program reads
                 // that the table was made without: made now (verify: only noted,
                 // the table has all).
-                let mut fill: Vec<u32> = Vec::new();
-                if table_named_only() != 0
-                    && let Some(built) = known.built.as_mut()
-                {
-                    let all: Vec<u32>;
-                    let merged: Vec<u32>;
-                    let need: &[u32] = match named_need_with_half(group, n, &half, slot) {
-                        Some(need) => {
-                            merged = need;
-                            &merged
+                let mut fill_inline = [0u32; 256];
+                let mut fill_inline_len = 0usize;
+                let mut fill_large: Vec<u32> = Vec::new();
+                if table_named_only() != 0 {
+                    match known.built.as_mut() {
+                        Some(SlotMask::Inline(built)) if n <= 256 => {
+                            let need = apply_half_mask(
+                                match group.named_mask_256 {
+                                    Some(m) => mask_and(m, below_mask(n)),
+                                    None => below_mask(n),
+                                },
+                                &half,
+                                slot,
+                                n,
+                            );
+                            let diff = mask_diff(need, *built);
+                            if diff != [0; 4] {
+                                for (w, d) in built.iter_mut().zip(diff) {
+                                    *w |= d;
+                                }
+                                named_count(1, 1);
+                                named_count(2, mask_count(diff));
+                                if table_named_only() == 1 {
+                                    fill_inline_len = mask_indices(diff, &mut fill_inline);
+                                }
+                            }
                         }
-                        None => {
-                            all = (0..n).collect();
-                            &all
+                        Some(SlotMask::Large(built)) => {
+                            let all: Vec<u32>;
+                            let merged: Vec<u32>;
+                            let need: &[u32] = match named_need_with_half(group, n, &half, slot) {
+                                Some(need) => {
+                                    merged = need;
+                                    &merged
+                                }
+                                None => {
+                                    all = (0..n).collect();
+                                    &all
+                                }
+                            };
+                            let missing: Vec<u32> = need.iter().copied().filter(|&k| !bit(built, k)).collect();
+                            if !missing.is_empty() {
+                                for &k in &missing {
+                                    set_bit(built, k);
+                                }
+                                named_count(1, 1);
+                                named_count(2, missing.len() as u64);
+                                if table_named_only() == 1 {
+                                    fill_large = missing;
+                                }
+                            }
                         }
-                    };
-                    let missing: Vec<u32> = need.iter().copied().filter(|&k| !bit(built, k)).collect();
-                    if !missing.is_empty() {
-                        for &k in &missing {
-                            set_bit(built, k);
-                        }
-                        named_count(1, 1);
-                        named_count(2, missing.len() as u64);
-                        if table_named_only() == 1 {
-                            fill = missing;
-                        }
+                        _ => {}
                     }
                 }
+                let fill: &[u32] = if fill_inline_len > 0 {
+                    &fill_inline[..fill_inline_len]
+                } else {
+                    &fill_large
+                };
                 if !fill.is_empty() {
                     let title_first = heap.index(table).filter(|first| first + n <= host.count());
-                    self.build_slots(list, heap, host, table, first, slot, group, &selected, &half, title_first, &fill, &mut ts);
+                    self.build_slots(list, heap, host, table, first, slot, group, &selected, &half, title_first, fill, &mut ts);
                 }
                 let Some(known) = self.fresh_tables.get_mut(&key) else { continue };
                 if table_named_only() == 2
                     && let Some(built) = known.built.as_ref()
                 {
                     // Every slot this program names ready, whatever path follows.
+                    let bits = built.as_slice();
                     let short = match named_need(group, n) {
-                        Some(need) => need.iter().filter(|&&k| !bit(built, k)).count(),
-                        None => (0..n).filter(|&k| !bit(built, k)).count(),
+                        Some(need) => need.iter().filter(|&&k| !bit(bits, k)).count(),
+                        None => (0..n).filter(|&k| !bit(bits, k)).count(),
                     };
                     named_count(3, short as u64);
                 }
@@ -5592,26 +5726,67 @@ impl State {
                 }
             }
             // (Fox T, `VICTORY_TABLE_NAMED_ONLY`) The slots made (as if, verify).
-            let built = match named_need_with_half(group, n, &half, slot) {
-                Some(need) if table_named_only() != 0 => {
-                    let mut bits = vec![0u64; n.div_ceil(64) as usize];
-                    for &k in &need {
-                        set_bit(&mut bits, k);
+            let mut inline_ks = [0u32; 256];
+            let mut inline_ks_len = 0usize;
+            let mut large_need: Option<Vec<u32>> = None;
+            let built = if n <= 256 {
+                let need_mask = group
+                    .named_mask_256
+                    .map(|m| apply_half_mask(mask_and(m, below_mask(n)), &half, slot, n));
+                let built = if table_named_only() != 0 {
+                    need_mask.map(|m| {
+                        named_count(6, 1);
+                        if table_named_only() == 2
+                            && let Some(named) = &group.named
+                        {
+                            let mut tmp = [0u32; 256];
+                            let len = mask_indices(m, &mut tmp);
+                            named_count(4, named.iter().filter(|&&k| k >= n).count() as u64);
+                            named_count(5, tmp[..len].iter().filter(|&&k| group.entry(k).is_none()).count() as u64);
+                            named_count(0, u64::from(n) - len as u64);
+                        }
+                        SlotMask::Inline(m)
+                    })
+                } else {
+                    None
+                };
+                if table_named_only() == 1
+                    && let Some(m) = need_mask
+                {
+                    inline_ks_len = mask_indices(m, &mut inline_ks);
+                    named_count(0, u64::from(n) - inline_ks_len as u64);
+                } else {
+                    inline_ks_len = n as usize;
+                    for (k, slot_k) in inline_ks[..inline_ks_len].iter_mut().enumerate() {
+                        *slot_k = k as u32;
                     }
-                    named_count(6, 1);
-                    // (Verify) What the code reads past the table's slots (never
-                    // made, as before), and what it reads that the used-resource
-                    // list does not name.
-                    if table_named_only() == 2
-                        && let Some(named) = &group.named
-                    {
-                        named_count(4, named.iter().filter(|&&k| k >= n).count() as u64);
-                        named_count(5, need.iter().filter(|&&k| group.entry(k).is_none()).count() as u64);
-                        named_count(0, u64::from(n) - need.len() as u64);
-                    }
-                    Some(bits)
                 }
-                _ => None,
+                built
+            } else {
+                let need = named_need_with_half(group, n, &half, slot);
+                let built = match need.as_deref() {
+                    Some(need) if table_named_only() != 0 => {
+                        let mut bits = vec![0u64; n.div_ceil(64) as usize];
+                        for &k in need {
+                            set_bit(&mut bits, k);
+                        }
+                        named_count(6, 1);
+                        // (Verify) What the code reads past the table's slots (never
+                        // made, as before), and what it reads that the used-resource
+                        // list does not name.
+                        if table_named_only() == 2
+                            && let Some(named) = &group.named
+                        {
+                            named_count(4, named.iter().filter(|&&k| k >= n).count() as u64);
+                            named_count(5, need.iter().filter(|&&k| group.entry(k).is_none()).count() as u64);
+                            named_count(0, u64::from(n) - need.len() as u64);
+                        }
+                        Some(SlotMask::Large(bits))
+                    }
+                    _ => None,
+                };
+                large_need = need;
+                built
             };
             named_count(7, 1);
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), built });
@@ -5629,17 +5804,16 @@ impl State {
                 }
             }
             let all: Vec<u32>;
-            let merged: Vec<u32>;
-            let ks: &[u32] = match named_need_with_half(group, n, &half, slot) {
-                Some(need) if table_named_only() == 1 => {
-                    named_count(0, u64::from(n) - need.len() as u64);
-                    merged = need;
-                    &merged
-                }
-                _ => {
-                    all = (0..n).collect();
-                    &all
-                }
+            let ks: &[u32] = if n <= 256 {
+                &inline_ks[..inline_ks_len]
+            } else if table_named_only() == 1
+                && let Some(need) = large_need.as_deref()
+            {
+                named_count(0, u64::from(n) - need.len() as u64);
+                need
+            } else {
+                all = (0..n).collect();
+                &all
             };
             self.build_slots(list, heap, host, table, first, slot, group, &selected, &half, title_first, ks, &mut ts);
             // (`VICTORY_TABLE_NAMED_ONLY=1`) The slots left as they are: of a
@@ -6712,12 +6886,28 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+/// Built-slot bitmask for [`FreshTable`], stack-inline for tables of up to
+/// 256 slots to avoid heap allocations per fresh table.
+enum SlotMask {
+    Inline([u64; 4]),
+    Large(Vec<u64>),
+}
+
+impl SlotMask {
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(words) => words,
+            Self::Large(words) => words,
+        }
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
     /// (Fox T, `VICTORY_TABLE_NAMED_ONLY`) Its slots made, one bit each
     /// (verify: those named-only would have made); `None`: all.
-    built: Option<Vec<u64>>,
+    built: Option<SlotMask>,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
@@ -7218,5 +7408,97 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod slot_mask_tests {
+    use super::{
+        SlotMask, TablePlan, apply_half_mask, below_mask, bit, early_textures_needed, mask_and,
+        mask_count, mask_diff, mask_indices, named_need_with_half, set_bit, set_inline_bit,
+    };
+    use victory_shader::{ResourceType, RootType, UsedResource};
+
+    #[test]
+    fn below_mask_covers_exact_bit_boundaries() {
+        assert_eq!(below_mask(0), [0; 4]);
+        assert_eq!(below_mask(1), [1, 0, 0, 0]);
+        assert_eq!(below_mask(63), [(1u64 << 63) - 1, 0, 0, 0]);
+        assert_eq!(below_mask(64), [u64::MAX, 0, 0, 0]);
+        assert_eq!(below_mask(65), [u64::MAX, 1, 0, 0]);
+        assert_eq!(below_mask(128), [u64::MAX, u64::MAX, 0, 0]);
+        assert_eq!(below_mask(255), [u64::MAX, u64::MAX, u64::MAX, (1u64 << 63) - 1]);
+        assert_eq!(below_mask(256), [u64::MAX; 4]);
+        assert_eq!(below_mask(300), [u64::MAX; 4]);
+    }
+
+    #[test]
+    fn inline_mask_matches_large_named_need_with_half() {
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 8,
+                user_data: 0,
+                slot: 2,
+            },
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 199 * 8,
+                lower_bound: 1,
+                stride: 1,
+                dwords: 8,
+                user_data: 0,
+                slot: 2,
+            },
+        ];
+        let plan = TablePlan::new(&used, &[], Some(&[(2, 63), (2, 64), (2, 199)]));
+        let group = &plan.groups[0];
+        let half = [(2u8, 5u32 * 8), (2u8, 128u32 * 8), (3u8, 7u32 * 8)];
+
+        for n in [65u32, 129, 200, 256] {
+            let need = apply_half_mask(
+                mask_and(group.named_mask_256.unwrap(), below_mask(n)),
+                &half,
+                2,
+                n,
+            );
+            let mut got = [0u32; 256];
+            let got_len = mask_indices(need, &mut got);
+            let expected = named_need_with_half(group, n, &half, 2).unwrap();
+            assert_eq!(&got[..got_len], expected.as_slice(), "n={n}");
+            assert_eq!(mask_count(need), expected.len() as u64);
+        }
+
+        let mut built = [0u64; 4];
+        set_inline_bit(&mut built, 0);
+        set_inline_bit(&mut built, 63);
+        let full = apply_half_mask(mask_and(group.named_mask_256.unwrap(), below_mask(256)), &half, 2, 256);
+        let diff = mask_diff(full, built);
+        let mut missing = [0u32; 256];
+        let mlen = mask_indices(diff, &mut missing);
+        assert_eq!(&missing[..mlen], &[5, 64, 128, 199]);
+
+        let mut vec_bits = vec![0u64; 4];
+        set_bit(&mut vec_bits, 5);
+        set_bit(&mut vec_bits, 200);
+        let inline = SlotMask::Inline(built);
+        let large = SlotMask::Large(vec_bits);
+        assert!(bit(inline.as_slice(), 63));
+        assert!(!bit(inline.as_slice(), 64));
+        assert!(bit(large.as_slice(), 200));
+    }
+
+    #[test]
+    fn early_textures_skipped_only_in_active_world_frames() {
+        assert!(early_textures_needed(10, u64::MAX, false));
+        assert!(!early_textures_needed(100, 100, false));
+        assert!(!early_textures_needed(102, 100, false));
+        assert!(early_textures_needed(103, 100, false));
+        assert!(early_textures_needed(100, 100, true));
     }
 }

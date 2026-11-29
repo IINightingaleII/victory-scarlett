@@ -1464,18 +1464,56 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
+/// Adaptive snapshot pool memory limit based on available physical RAM (`avail_ram`).
+fn snapshot_pool_cap_bytes(avail_ram: Option<u64>) -> usize {
+    match avail_ram {
+        None => 512 << 20,
+        Some(avail) if avail >= (6 << 30) => 512 << 20,
+        Some(avail) if avail >= (3 << 30) => 256 << 20,
+        Some(avail) if avail >= (3 << 29) => 128 << 20,
+        Some(_) => 32 << 20,
+    }
+}
+
+/// Maximum total snapshot bytes kept in [`POOL`], refreshed at most every 500 ms
+/// (or overridden via `VICTORY_SNAPSHOT_POOL_MB`).
+fn snapshot_kept_bytes() -> usize {
+    static OVERRIDE_MB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(mb) = *OVERRIDE_MB.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    }) {
+        return mb << 20;
+    }
+    static LAST_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CACHED_AVAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let now = crate::host::now_ms();
+    let prev = LAST_CHECK_MS.load(Ordering::Relaxed);
+    let avail = if prev == 0 || now.saturating_sub(prev) >= 500 {
+        let fresh = crate::host::available_physical_ram();
+        CACHED_AVAIL.store(fresh.unwrap_or(u64::MAX), Ordering::Relaxed);
+        LAST_CHECK_MS.store(now.max(1), Ordering::Relaxed);
+        fresh
+    } else {
+        let cached = CACHED_AVAIL.load(Ordering::Relaxed);
+        (cached != u64::MAX).then_some(cached)
+    };
+    snapshot_pool_cap_bytes(avail)
+}
+
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those up to [`snapshot_kept_bytes`] bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let cap = snapshot_kept_bytes();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
+    let strict = cap <= (32 << 20);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if total > cap && (strict || kept > 0) {
             break;
         }
         kept += 1;
@@ -1484,6 +1522,20 @@ fn give_back(v: Vec<u8>) {
     let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
+}
+
+#[cfg(test)]
+mod snapshot_pool_tests {
+    use super::snapshot_pool_cap_bytes;
+
+    #[test]
+    fn cap_scales_down_under_ram_pressure() {
+        assert_eq!(snapshot_pool_cap_bytes(None), 512 << 20);
+        assert_eq!(snapshot_pool_cap_bytes(Some(8 << 30)), 512 << 20);
+        assert_eq!(snapshot_pool_cap_bytes(Some(4 << 30)), 256 << 20);
+        assert_eq!(snapshot_pool_cap_bytes(Some(2 << 30)), 128 << 20);
+        assert_eq!(snapshot_pool_cap_bytes(Some(780 << 20)), 32 << 20);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
