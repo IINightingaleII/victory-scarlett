@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
+mod alias_rt;
+#[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

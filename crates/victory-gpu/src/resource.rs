@@ -1279,6 +1279,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Backed by physical-page aliased Tier-2 heap tiles (`crate::alias_rt`):
+    /// requires D3D12 aliasing barriers on write transitions.
+    pub(crate) aliased_rt: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1703,7 +1706,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t)
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1762,9 +1769,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+        let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
+        let (texture, aliased_rt) = match texture {
+            Some(texture) => (Some(texture), false),
+            None => match host_texture_as(&r.desc.from_level(base), r.host.state, clear, false, alias) {
+                Some((t, aliased_rt)) => (Some(t), aliased_rt),
+                None => (None, false),
+            },
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1785,6 +1796,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
+            None if aliased_rt => HostTexture::new_aliased_rt(texture, state),
             None => HostTexture::new(texture, state),
         };
         host.base = base;
@@ -1915,8 +1927,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     let most = targets_room_cap();
-    // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    // Every host texture's bytes less those of the copies the title fills,
+    // plus physical Tier-2 heap chunks used by aliased targets.
+    let targets = HOST_TEXTURES[1]
+        .load(Relaxed)
+        .saturating_sub(KINDS[1].load(Relaxed))
+        .saturating_add(crate::alias_rt::allocated_bytes());
     most.saturating_sub(targets)
 }
 
@@ -3320,6 +3336,35 @@ impl HostTexture {
             remade: Default::default(),
             uploads: Default::default(),
             flags,
+            aliased_rt: false,
+        }
+    }
+
+    /// An aliased transient RT/depth/UAV backed by shared Tier-2 physical heap
+    /// tiles (`crate::alias_rt`): physical heap bytes are tracked in `alias_rt`,
+    /// so individual aliases are counted as 0 bytes in `HOST_TEXTURES[1]`.
+    fn new_aliased_rt(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+    ) -> HostTexture {
+        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a live texture.
+        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        HostTexture {
+            texture,
+            state: std::sync::atomic::AtomicU32::new(state),
+            bytes: 0,
+            filled: false,
+            tiled: None,
+            base: 0,
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            grown: Default::default(),
+            holds: Default::default(),
+            ahead: crate::texture::ahead::fresh(),
+            remade: Default::default(),
+            uploads: Default::default(),
+            flags,
+            aliased_rt: true,
         }
     }
 
@@ -3347,6 +3392,7 @@ impl HostTexture {
             remade: Default::default(),
             uploads: Default::default(),
             flags,
+            aliased_rt: false,
         }
     }
 }
@@ -3430,25 +3476,17 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 }
 
 /// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
-}
-
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// without the console's layout and flags. `reserved`: without memory of its
+/// own, to be given tiles level by level (`crate::tiles`); `alias`: physical
+/// `(address, xbox_bytes)` range when eligible for Tier-2 RT aliasing.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    alias: Option<(usize, u64)>,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3521,7 +3559,28 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, false));
+    }
+    // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
+    // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
+    if !reserved
+        && !fills(desc)
+        && let Some((addr, xbox_bytes)) = alias
+    {
+        let initial_state = D3D12_RESOURCE_STATES(
+            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+        );
+        // SAFETY: `d` has PC layout matching `D3D12_RESOURCE_DESC`; `clear_value` matches `D3D12_CLEAR_VALUE`.
+        let d3d_desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+        let d3d_clear = clear_value
+            .as_ref()
+            .map(|v| unsafe { &*std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>() });
+        if let Some(t) = crate::alias_rt::try_create(host, d3d_desc, initial_state, d3d_clear, addr, xbox_bytes) {
+            crate::host::name(&t, || {
+                format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            });
+            return Some((t, true));
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3573,7 +3632,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made

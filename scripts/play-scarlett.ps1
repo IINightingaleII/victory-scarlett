@@ -222,7 +222,7 @@ $set = [ordered]@{
     # Keep default worker thread counts (8/6/4) rather than 12/8/6 to avoid guards-lock oversubscription on 16-CPU hosts.
     VICTORY_MAP_DEFER = '1'; VICTORY_REMAP_SAME = '1'
     VICTORY_DSTORAGE_WORKERS = 'physical'; VICTORY_KEEP_FREED = '0'
-    VICTORY_BUFFERS_AHEAD = '0'
+    VICTORY_BUFFERS_AHEAD = '0'; VICTORY_ALIAS_TARGETS = '1'
 }
 if ($Hooks -and -not $NoHooks) {
     # The memory hooks
@@ -293,7 +293,7 @@ if ($DryRun) {
         }
         Write-Host ("  {0} = {1}   [from file: '{2}'; wins: {3}]" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset)' }), $fromFile[$k], $wins)
     }
-    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS') {
+    foreach ($k in 'VICTORY_CARD_ROOM_FOR_TARGETS_MB', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_HEAP_PACK', 'VICTORY_COPY_NO_READBACK', 'VICTORY_BVH_BUILDER', 'VICTORY_AMBIENT', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_SIZE', 'VICTORY_INPLACE', 'VICTORY_POOL_INPLACE', 'VICTORY_PORT_CONSTANTS', 'VICTORY_BUFFERS_AHEAD', 'VICTORY_ALIAS_TARGETS', 'VICTORY_HEAP_SYNC_AT_SUBMIT') {
         Write-Host ("  effective {0} = {1}" -f $k, $(if ($set.Contains($k)) { $set[$k] } else { '(unset: the game default)' }))
     }
     exit 0
