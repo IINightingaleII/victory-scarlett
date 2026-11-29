@@ -177,8 +177,9 @@ $set = [ordered]@{
     # Picture: pipelines with static samplers are made each run, not loaded from the saved library
     VICTORY_SAMPLERS_MADE = '1'
 
-    # Draw set-up: only the table slots a program can read; texture-queue notes that change nothing skip its lock
-    VICTORY_TABLE_NAMED_ONLY = '1'; VICTORY_QUEUE_MARKS = '1'
+    # Draw set-up: only the table slots a program can read; texture-queue notes that change nothing skip its lock;
+    # start descriptor heap sync at title submit so the round overlaps queue waiting
+    VICTORY_TABLE_NAMED_ONLY = '1'; VICTORY_QUEUE_MARKS = '1'; VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
 
     # Submit-thread flight waits, refresh spreading, card-copy tracking, and shared 64 KiB texture pages
     # (VICTORY_PAGE_MIGRATE stays off)
